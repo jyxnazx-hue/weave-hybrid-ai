@@ -1,766 +1,673 @@
-import React, { useState } from "react";
-import { Handle, NodeResizer, Position, type NodeProps, useViewport } from "@xyflow/react";
+import React, { useState, useRef, useEffect } from 'react';
 import {
-  ArrowUpRight,
-  Check,
-  CheckSquare,
-  Copy,
-  Edit3,
-  FileText,
-  GitBranch,
-  Heading2,
-  List,
-  Loader2,
-  Maximize2,
-  Minus,
-  Quote,
-  Scale,
   Sparkles,
+  Copy,
+  Pin,
+  Spline,
+  Maximize2,
+  Minimize2,
   Trash2,
-  Wand2,
-} from "lucide-react";
-import type { JargonGlossaryItem, MicroFlowEdge, MicroFlowNode } from "../types/weave";
+  MoreHorizontal,
+  Link2,
+  Bookmark,
+  Lock,
+  Unlock,
+  Tag,
+  Quote,
+  Download,
+  ArrowLeftRight,
+  EyeOff,
+  Volume2,
+  ExternalLink,
+  Check,
+} from 'lucide-react';
+import type { CardData, PastelTint } from '../types';
 
-export type CardTintKey = "white" | "sand" | "sage" | "sky" | "rose";
+interface CanvasCardProps {
+  card: CardData;
+  isSelected: boolean;
+  isMultiSelected: boolean;
+  isConnectSource: boolean;
+  backlinkCount: number;
+  onSelect: (e: React.MouseEvent, cardId: string) => void;
+  onUpdate: (cardId: string, patch: Partial<CardData>) => void;
+  onDelete: (cardId: string) => void;
+  onDuplicate: (cardId: string) => void;
+  onStartConnect: (cardId: string) => void;
+  onOpenCardAI: (cardId: string) => void;
+  onRunXRay: (cardId: string) => Promise<void>;
+  onRunMicroFlow: (cardId: string) => Promise<void>;
+  onRunInlineCommand: (
+    cardId: string,
+    cmd: 'simplify' | 'distill' | 'continue' | 'counter' | 'questions' | 'latex'
+  ) => Promise<void>;
+}
 
-export const CARD_TINTS: Record<
-  CardTintKey,
-  { label: string; bg: string; border: string; swatch: string }
-> = {
-  white: {
-    label: "Paper White",
-    bg: "bg-white",
-    border: "border-[#E5E7EB]",
-    swatch: "bg-white border-[#D1D5DB]",
-  },
-  sand: {
-    label: "Warm Sand",
-    bg: "bg-[#FDF8EE]",
-    border: "border-[#EFE3C8]",
-    swatch: "bg-[#F6E8C8] border-[#DFCCA3]",
-  },
-  sage: {
-    label: "Sage Mist",
-    bg: "bg-[#F3F8F4]",
-    border: "border-[#D7E8DC]",
-    swatch: "bg-[#D5EAD9] border-[#B4D4BC]",
-  },
-  sky: {
-    label: "Sky Tint",
-    bg: "bg-[#F2F7FD]",
-    border: "border-[#D5E3F6]",
-    swatch: "bg-[#D3E4FA] border-[#B1CCEE]",
-  },
-  rose: {
-    label: "Rose Blush",
-    bg: "bg-[#FDF4F5]",
-    border: "border-[#F3D8DC]",
-    swatch: "bg-[#F7D7DC] border-[#E4B6BD]",
-  },
+const PASTEL_BG: Record<PastelTint, string> = {
+  default: 'bg-white border-gray-200/90',
+  cream: 'bg-[#faf6ee] border-[#ebe2d1]',
+  pink: 'bg-[#fdf2f6] border-[#f4dce6]',
+  sky: 'bg-[#f1f7fb] border-[#d9e8f3]',
+  sage: 'bg-[#f2f7f3] border-[#dce8df]',
+  lavender: 'bg-[#f5f3fb] border-[#e4dff3]',
 };
 
-const MicroFlowDiagram: React.FC<{ nodes: MicroFlowNode[]; edges: MicroFlowEdge[] }> = ({
-  nodes,
-  edges,
+const PASTEL_SWATCHES: { id: PastelTint; label: string; dot: string }[] = [
+  { id: 'default', label: 'Paper White', dot: 'bg-white' },
+  { id: 'cream', label: 'Warm Cream', dot: 'bg-[#f5ebd6]' },
+  { id: 'pink', label: 'Soft Blush', dot: 'bg-[#fadce8]' },
+  { id: 'sky', label: 'Pale Sky', dot: 'bg-[#d9ecf8]' },
+  { id: 'sage', label: 'Sage Mist', dot: 'bg-[#dcecdf]' },
+  { id: 'lavender', label: 'Soft Lavender', dot: 'bg-[#e6e0f8]' },
+];
+
+const SLASH_ITEMS = [
+  { cmd: '/h1', label: 'Heading 1', insert: '\n# ' },
+  { cmd: '/h2', label: 'Heading 2', insert: '\n## ' },
+  { cmd: '/list', label: 'Bullet List', insert: '\n• ' },
+  { cmd: '/todo', label: 'Checklist', insert: '\n☐ ' },
+  { cmd: '/quote', label: 'Blockquote', insert: '\n> ' },
+  { cmd: '/latex', label: 'LaTeX Equation', insert: '\n$$\n\\int_{a}^{b} f(x)\\,dx\n$$\n' },
+  { cmd: '/code', label: 'Code Block', insert: '\n```\n\n```\n' },
+  { cmd: '/div', label: 'Divider', insert: '\n---\n' },
+];
+
+const AI_TRIGGER_ITEMS = [
+  { cmd: 'simplify', label: 'Simplify into 3 points' },
+  { cmd: 'distill', label: 'Distill core claim' },
+  { cmd: 'continue', label: 'Continue writing' },
+  { cmd: 'counter', label: 'Generate counter-argument' },
+  { cmd: 'questions', label: 'Surface open questions' },
+  { cmd: 'latex', label: 'Format as LaTeX math' },
+] as const;
+
+export const CanvasCard: React.FC<CanvasCardProps> = ({
+  card,
+  isSelected,
+  isMultiSelected,
+  isConnectSource,
+  backlinkCount,
+  onSelect,
+  onUpdate,
+  onDelete,
+  onDuplicate,
+  onStartConnect,
+  onOpenCardAI,
+  onRunXRay,
+  onRunMicroFlow,
+  onRunInlineCommand,
 }) => {
-  if (!nodes || nodes.length === 0) return null;
-  return (
-    <div className="mt-2.5 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-2">
-      <div className="flex flex-wrap items-center justify-between gap-1">
-        {nodes.map((n, idx) => {
-          const outgoing = edges.find((e) => e.from === n.id);
-          return (
-            <React.Fragment key={n.id}>
-              <div className="min-w-16 flex-1 rounded border border-[#D1D5DB] bg-white px-1.5 py-1 text-center text-[10px] font-medium leading-tight text-[#111827]">
-                {n.label}
-              </div>
-              {idx < nodes.length - 1 && (
-                <div className="flex flex-col items-center px-0.5 text-[8px] text-[#6B7280]">
-                  <span>{outgoing?.relation || "→"}</span>
-                  <span className="leading-none">→</span>
-                </div>
-              )}
-            </React.Fragment>
-          );
-        })}
-      </div>
-    </div>
-  );
-};
+  const [hovered, setHovered] = useState(false);
+  const [showColors, setShowColors] = useState(false);
+  const [showMore, setShowMore] = useState(false);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  const [copiedToast, setCopiedToast] = useState(false);
+  const [slashMenu, setSlashMenu] = useState<'/' | '>' | null>(null);
+  const [busyCmd, setBusyCmd] = useState<string | null>(null);
+  const bodyRef = useRef(null as HTMLTextAreaElement | null);
 
-export const CanvasCard: React.FC<NodeProps> = ({ id, data, selected }) => {
-  const { zoom } = useViewport();
-  const isCondensed = zoom < 0.5;
-
-  const d = data as Record<string, unknown>;
-  const nodeType = (d.nodeType as string) || "note";
-  const tintKey =
-    ((d.tint as CardTintKey) || "white") in CARD_TINTS
-      ? ((d.tint as CardTintKey) || "white")
-      : "white";
-  const tint = CARD_TINTS[tintKey];
-
-  const [isEditing, setIsEditing] = useState(false);
-  const [editTitle, setEditTitle] = useState(
-    (d.title as string) || (d.label as string) || (d.sourceTitle as string) || ""
-  );
-  const [editBody, setEditBody] = useState(
-    (d.coreClaim as string) || (d.content as string) || ""
-  );
-  const [slashFilter, setSlashFilter] = useState<string | null>(null);
-  const [aiTriggerOpen, setAiTriggerOpen] = useState(false);
-
-  const [showXRay, setShowXRay] = useState(false);
-  const [showFlow, setShowFlow] = useState(false);
-  const [showRawQuote, setShowRawQuote] = useState(false);
-  const [loadingAction, setLoadingAction] = useState<"xray" | "flow" | "inlineAI" | null>(null);
-
-  const onUpdate = d.onUpdateNode as ((nodeId: string, patch: Record<string, unknown>) => void) | undefined;
-  const onDelete = d.onDeleteNode as ((nodeId: string) => void) | undefined;
-  const onDuplicate = d.onDuplicateNode as ((nodeId: string) => void) | undefined;
-  const onRunXRay = d.onRunXRay as ((nodeId: string) => Promise<void>) | undefined;
-  const onRunFlow = d.onRunFlow as ((nodeId: string) => Promise<void>) | undefined;
-  const onRunInlineAI = d.onRunInlineAI as
-    | ((text: string, action: "sharpen" | "counter" | "bullets" | "continue") => Promise<string>)
-    | undefined;
-  const onOpenNoteInEditor = d.onOpenNoteInEditor as ((nodeId: string) => void) | undefined;
-  const onOpenDocument = d.onOpenDocument as ((nodeId: string) => void) | undefined;
-
-  const handleSaveEdit = () => {
-    setIsEditing(false);
-    setSlashFilter(null);
-    setAiTriggerOpen(false);
-    if (!onUpdate) return;
-    if (nodeType === "frame") {
-      onUpdate(id, { label: editTitle.trim() || "Topic Frame" });
-    } else if (nodeType === "note") {
-      onUpdate(id, { title: editTitle.trim() || "Note", content: editBody });
-    } else {
-      onUpdate(id, {
-        sourceTitle: editTitle.trim() || "Clip",
-        coreClaim: editBody,
-      });
+  useEffect(() => {
+    if (bodyRef.current && !isFullScreen) {
+      bodyRef.current.style.height = 'auto';
+      bodyRef.current.style.height = `${Math.max(108, bodyRef.current.scrollHeight)}px`;
     }
-  };
+  }, [card.body, isFullScreen]);
 
-  // Detect `//` Inline AI Cursor OR `/` Block Command while typing
   const handleBodyChange = (val: string) => {
-    setEditBody(val);
-    if (val.endsWith("//")) {
-      setAiTriggerOpen(true);
-      setSlashFilter(null);
-      return;
-    }
-    setAiTriggerOpen(false);
-
-    const match = val.match(/(?:^|\n)\/([a-zA-Z0-9]*)$/);
-    if (match) {
-      setSlashFilter(match[1].toLowerCase());
-    } else {
-      setSlashFilter(null);
+    if (card.locked) return;
+    onUpdate(card.id, { body: val, updatedAt: Date.now() });
+    const lastChar = val.slice(-1);
+    const prevChar = val.slice(-2, -1);
+    if (lastChar === '/' && (prevChar === '' || prevChar === '\n' || prevChar === ' ')) {
+      setSlashMenu('/');
+    } else if (
+      lastChar === '>' &&
+      (prevChar === '' || prevChar === '\n' || prevChar === ' ')
+    ) {
+      setSlashMenu('>');
+    } else if (slashMenu) {
+      setSlashMenu(null);
     }
   };
 
-  const executeInlineCursorAI = async (
-    action: "sharpen" | "counter" | "bullets" | "continue"
+  const applySlashBlock = (insert: string) => {
+    const cleaned = card.body.replace(/\/$/, '');
+    onUpdate(card.id, { body: `${cleaned}${insert}`, updatedAt: Date.now() });
+    setSlashMenu(null);
+    bodyRef.current?.focus();
+  };
+
+  const triggerAICommand = async (
+    cmd: 'simplify' | 'distill' | 'continue' | 'counter' | 'questions' | 'latex'
   ) => {
-    const cleanText = editBody.replace(/\/\/$/, "").trim();
-    setAiTriggerOpen(false);
-    if (!cleanText || !onRunInlineAI) return;
-    setLoadingAction("inlineAI");
+    const cleaned = card.body.replace(/>$/, '').trim();
+    onUpdate(card.id, { body: cleaned });
+    setSlashMenu(null);
+    setBusyCmd(cmd);
     try {
-      const output = await onRunInlineAI(cleanText, action);
-      if (action === "sharpen" || action === "bullets") {
-        setEditBody(output);
-      } else {
-        setEditBody(`${cleanText}\n\n${output}`);
-      }
+      await onRunInlineCommand(card.id, cmd);
     } finally {
-      setLoadingAction(null);
+      setBusyCmd(null);
     }
   };
 
-  const applySlashCommand = (cmd: string) => {
-    const cleaned = editBody.replace(/(?:^|\n)\/[a-zA-Z0-9]*$/, (m) =>
-      m.startsWith("\n") ? "\n" : ""
-    );
-    setSlashFilter(null);
+  const startResize = (e: React.MouseEvent) => {
+    if (card.locked) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startW = card.width || 272;
+    const startH = card.height || 200;
 
-    if (cmd === "heading") setEditBody(cleaned + "### Heading\n");
-    else if (cmd === "bullet") setEditBody(cleaned + "• ");
-    else if (cmd === "todo") setEditBody(cleaned + "☐ ");
-    else if (cmd === "quote") setEditBody(cleaned + "> ");
-    else if (cmd === "divider") setEditBody(cleaned + "\n──────────\n");
+    const onMove = (moveEvent: MouseEvent) => {
+      const nextW = Math.max(220, startW + (moveEvent.clientX - startX));
+      const nextH = Math.max(200, startH + (moveEvent.clientY - startY));
+      onUpdate(card.id, { width: nextW, height: nextH });
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
   };
 
-  // Spatial Frame Container
-  if (nodeType === "frame") {
-    const label = (d.label as string) || "Topic Frame";
+  const showFloatingBar = (hovered || isSelected) && !isMultiSelected;
+
+  if (card.isSkeleton) {
     return (
       <div
-        className={`relative h-full w-full rounded-2xl border transition-colors ${
-          selected
-            ? "border-[#1f2937] bg-[#F3F4F6]/60"
-            : "border-[#D1D5DB] bg-white/50"
-        }`}
+        style={{ width: card.width || 272, minHeight: 200 }}
+        className="rounded-2xl border border-gray-200 bg-white p-4 shadow-xs animate-pulse"
       >
-        <NodeResizer
-          isVisible={selected}
-          minWidth={280}
-          minHeight={180}
-          lineClassName="border-[#1f2937]"
-          handleClassName="h-2.5 w-2.5 rounded-sm border border-[#1f2937] bg-white"
-        />
-        <div className="absolute -top-6 left-0 flex items-center gap-2">
-          {isEditing ? (
-            <input
-              autoFocus
-              value={editTitle}
-              onChange={(e) => setEditTitle(e.target.value)}
-              onBlur={handleSaveEdit}
-              onKeyDown={(e) => e.key === "Enter" && handleSaveEdit()}
-              className="rounded border border-[#1f2937] bg-white px-1.5 py-0.5 text-xs font-semibold text-[#111827] focus:outline-none"
-            />
-          ) : (
-            <span
-              onDoubleClick={() => {
-                setEditTitle(label);
-                setIsEditing(true);
-              }}
-              className="cursor-text text-xs font-semibold tracking-tight text-[#374151]"
-            >
-              {label}
-            </span>
-          )}
-          {selected && onDelete && (
-            <button
-              onClick={() => onDelete(id)}
-              className="rounded p-0.5 text-[#9CA3AF] hover:text-[#111827]"
-              title="Delete frame"
-            >
-              <Trash2 className="h-3 w-3" />
-            </button>
-          )}
+        <div className="h-4 w-2/3 rounded-full bg-gray-200 mb-3" />
+        <div className="space-y-2">
+          <div className="h-3 w-full rounded-full bg-gray-100" />
+          <div className="h-3 w-5/6 rounded-full bg-gray-100" />
+          <div className="h-3 w-4/6 rounded-full bg-gray-100" />
         </div>
       </div>
     );
   }
 
-  const externalTitle =
-    (d.title as string) ||
-    (d.sourceTitle as string) ||
-    (nodeType === "diagram" ? "Diagram" : nodeType === "document" ? "Synthesized Note" : "Clip");
-
-  const headline =
-    (d.title as string) ||
-    (d.coreClaim as string) ||
-    (d.content as string) ||
-    "Untitled";
-
-  if (isCondensed) {
-    return (
-      <div
-        className={`w-56 rounded-xl border ${tint.bg} px-3 py-2 shadow-xs ${
-          selected ? "border-[#1f2937] ring-1 ring-[#1f2937]" : tint.border
-        }`}
-      >
-        <Handle id="left" type="source" position={Position.Left} className="h-2! w-2! bg-[#1f2937]!" />
-        <p className="truncate font-serif text-xs font-medium text-[#111827]">{headline}</p>
-        <Handle id="right" type="source" position={Position.Right} className="h-2! w-2! bg-[#1f2937]!" />
-      </div>
-    );
-  }
-
-  const entities = Array.isArray(d.entities) ? (d.entities as string[]) : [];
-  const xrayBullets = Array.isArray(d.xrayBullets) ? (d.xrayBullets as string[]) : undefined;
-  const xrayGlossary = Array.isArray(d.xrayGlossary)
-    ? (d.xrayGlossary as JargonGlossaryItem[])
-    : undefined;
-  const microFlow = d.microFlow as
-    | { nodes: MicroFlowNode[]; edges: MicroFlowEdge[] }
-    | undefined;
-
-  const slashItems = [
-    { id: "heading", label: "Heading", icon: Heading2 },
-    { id: "bullet", label: "Bullet list", icon: List },
-    { id: "todo", label: "Checklist", icon: CheckSquare },
-    { id: "quote", label: "Quote block", icon: Quote },
-    { id: "divider", label: "Divider", icon: Minus },
-  ].filter(
-    (item) =>
-      !slashFilter ||
-      item.id.includes(slashFilter) ||
-      item.label.toLowerCase().includes(slashFilter)
-  );
-
-  return (
-    <div className="group relative h-full w-72 select-text">
-      <NodeResizer
-        isVisible={selected}
-        minWidth={288}
-        minHeight={132}
-        lineClassName="border-[#1f2937]"
-        handleClassName="h-2.5 w-2.5 rounded-sm border border-[#1f2937] bg-white"
-      />
-
-      {/* Hover & Selection Floating Action Bar */}
-      {!isEditing && (
+  const cardInner = (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => {
+        setHovered(false);
+        setShowColors(false);
+        setShowMore(false);
+      }}
+      onMouseDown={(e) => {
+        if (!isFullScreen) onSelect(e, card.id);
+      }}
+      style={
+        isFullScreen
+          ? undefined
+          : {
+              width: card.width || 272,
+              minHeight: Math.max(200, card.height || 200),
+            }
+      }
+      className={`group relative rounded-2xl border transition-all duration-150 select-none ${
+        PASTEL_BG[card.tint || 'default']
+      } ${
+        isFullScreen
+          ? 'w-full max-w-2xl `min-h-[480px]` p-8 shadow-2xl'
+          : 'p-4'
+      } ${
+        isConnectSource
+          ? 'ring-2 ring-sky-700 shadow-md'
+          : isSelected
+            ? 'ring-1 ring-sky-700/40 shadow-md'
+            : 'shadow-[0_1px_3px_rgba(0,0,0,0.03)] hover:shadow-md'
+      }`}
+    >
+      {/* Hover / Selection Floating Pill Bar: 7 Primary Actions + "..." More */}
+      {showFloatingBar && (
         <div
-          className={`nodrag absolute -top-9 right-0 z-20 flex items-center gap-0.5 rounded-full border border-[#E5E7EB] bg-white px-1.5 py-1 shadow-md transition-opacity ${
-            selected
-              ? "opacity-100"
-              : "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100"
-          }`}
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute -top-10 left-0 z-30 flex items-center gap-0.5 rounded-full border border-gray-200/90 bg-white/95 px-2 py-1 shadow-md backdrop-blur-xs text-gray-700"
         >
+          {/* 1. Ask Gemini (Single Sparkle Icon + Ask Gemini) */}
           <button
-            disabled={loadingAction === "xray" || loadingAction === "inlineAI"}
-            onClick={async () => {
-              if (nodeType === "concept") {
-                if (xrayBullets) {
-                  setShowXRay(!showXRay);
-                  return;
-                }
-                if (!onRunXRay) return;
-                setLoadingAction("xray");
-                await onRunXRay(id);
-                setLoadingAction(null);
-                setShowXRay(true);
-              } else if (nodeType === "note" && onRunInlineAI) {
-                const body = (d.content as string) || "";
-                if (!body.trim()) return;
-                setLoadingAction("inlineAI");
-                const expanded = await onRunInlineAI(body, "continue");
-                onUpdate?.(id, { content: `${body.trim()}\n\n${expanded}` });
-                setLoadingAction(null);
-              }
-            }}
-            title={nodeType === "concept" ? "Ask AI: X-Ray Breakdown" : "Ask AI: Continue Thought"}
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
-              showXRay
-                ? "bg-[#1f2937] text-white"
-                : "text-[#374151] hover:bg-[#F3F4F6]"
-            }`}
+            onClick={() => onOpenCardAI(card.id)}
+            className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50 transition"
+            title="Ask Gemini about this note"
           >
-            {loadingAction === "xray" || loadingAction === "inlineAI" ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Sparkles className="h-3 w-3" />
-            )}
-            Ask AI
+            <Sparkles className="w-3.5 h-3.5 text-sky-700" />
+            <span>Ask Gemini</span>
           </button>
 
-          {nodeType === "concept" && (
-            <>
-              <button
-                disabled={loadingAction === "flow"}
-                onClick={async () => {
-                  if (microFlow) {
-                    setShowFlow(!showFlow);
-                    return;
-                  }
-                  if (!onRunFlow) return;
-                  setLoadingAction("flow");
-                  await onRunFlow(id);
-                  setLoadingAction(null);
-                  setShowFlow(true);
-                }}
-                title="Causal Flow"
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                  showFlow
-                    ? "bg-[#1f2937] text-white"
-                    : "text-[#374151] hover:bg-[#F3F4F6]"
-                }`}
-              >
-                {loadingAction === "flow" ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <GitBranch className="h-3 w-3" />
-                )}
-                Flow
-              </button>
-
-              <button
-                onClick={() => setShowRawQuote(!showRawQuote)}
-                title="Original Quote"
-                className={`rounded-full p-1 transition-colors ${
-                  showRawQuote
-                    ? "bg-[#1f2937] text-white"
-                    : "text-[#4B5563] hover:bg-[#F3F4F6]"
-                }`}
-              >
-                <Quote className="h-3 w-3" />
-              </button>
-            </>
-          )}
-
-          {(nodeType === "note" || nodeType === "concept") && onOpenNoteInEditor && (
-            <button
-              onClick={() => onOpenNoteInEditor(id)}
-              title="Open in Full Editor"
-              className="rounded-full p-1 text-[#4B5563] hover:bg-[#F3F4F6] hover:text-[#111827]"
-            >
-              <Maximize2 className="h-3 w-3" />
-            </button>
-          )}
-
-          {/* Pastel Tint Swatches */}
-          <div className="mx-0.5 flex items-center gap-0.5 border-x border-[#ECEEF2] px-1">
-            {(Object.keys(CARD_TINTS) as CardTintKey[]).map((key) => (
-              <button
-                key={key}
-                onClick={() => onUpdate?.(id, { tint: key })}
-                title={CARD_TINTS[key].label}
-                className={`h-2.5 w-2.5 rounded-full border transition-transform hover:scale-125 ${
-                  CARD_TINTS[key].swatch
-                } ${tintKey === key ? "ring-1 ring-[#1f2937]" : ""}`}
-              />
-            ))}
-          </div>
-
-          {(nodeType === "note" || nodeType === "concept") && (
+          {/* 2. Pastel Color Pill */}
+          <div className="relative">
             <button
               onClick={() => {
-                setEditTitle((d.title as string) || (d.sourceTitle as string) || "");
-                setEditBody((d.coreClaim as string) || (d.content as string) || "");
-                setIsEditing(true);
+                setShowColors((v) => !v);
+                setShowMore(false);
               }}
-              title="Edit inline"
-              className="rounded-full p-1 text-[#4B5563] hover:bg-[#F3F4F6] hover:text-[#111827]"
+              className="flex items-center justify-center rounded-full p-1.5 hover:bg-gray-100"
+              title="Note pastel color"
             >
-              <Edit3 className="h-3 w-3" />
+              <span className="h-3.5 w-3.5 rounded-full border border-gray-400 bg-linear-to-tr from-[#f5ebd6] via-[#fadce8] to-[#d9ecf8]" />
             </button>
-          )}
+            {showColors && (
+              <div className="absolute left-0 top-8 z-40 flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-2.5 py-1.5 shadow-lg">
+                {PASTEL_SWATCHES.map((sw) => (
+                  <button
+                    key={sw.id}
+                    onClick={() => {
+                      onUpdate(card.id, { tint: sw.id });
+                      setShowColors(false);
+                    }}
+                    title={sw.label}
+                    className={`h-4 w-4 rounded-full border border-gray-300 transition hover:scale-110 ${sw.dot} ${
+                      card.tint === sw.id ? 'ring-2 ring-sky-700' : ''
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
 
-          {onDuplicate && (
-            <button
-              onClick={() => onDuplicate(id)}
-              title="Duplicate"
-              className="rounded-full p-1 text-[#4B5563] hover:bg-[#F3F4F6] hover:text-[#111827]"
-            >
-              <Copy className="h-3 w-3" />
-            </button>
-          )}
+          {/* 3. Duplicate */}
+          <button
+            onClick={() => onDuplicate(card.id)}
+            className="rounded-full p-1.5 hover:bg-gray-100 text-gray-700"
+            title="Duplicate"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
 
-          {onDelete && (
+          {/* 4. Pin */}
+          <button
+            onClick={() => onUpdate(card.id, { pinned: !card.pinned })}
+            className={`rounded-full p-1.5 hover:bg-gray-100 ${
+              card.pinned ? 'text-sky-700 bg-sky-50' : 'text-gray-700'
+            }`}
+            title={card.pinned ? 'Unpin' : 'Pin'}
+          >
+            <Pin className="w-3.5 h-3.5" />
+          </button>
+
+          {/* 5. Connect */}
+          <button
+            onClick={() => onStartConnect(card.id)}
+            className="rounded-full p-1.5 hover:bg-gray-100 text-gray-700"
+            title="Connect to another note"
+          >
+            <Spline className="w-3.5 h-3.5" />
+          </button>
+
+          {/* 6. Full Screen */}
+          <button
+            onClick={() => setIsFullScreen((v) => !v)}
+            className="rounded-full p-1.5 hover:bg-gray-100 text-gray-700"
+            title={isFullScreen ? 'Exit full screen' : 'Full screen'}
+          >
+            {isFullScreen ? (
+              <Minimize2 className="w-3.5 h-3.5" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5" />
+            )}
+          </button>
+
+          {/* 7. Delete */}
+          <button
+            onClick={() => onDelete(card.id)}
+            className="rounded-full p-1.5 hover:bg-gray-100 text-gray-700"
+            title="Delete"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+
+          {/* "..." More Overflow Menu */}
+          <div className="relative">
             <button
-              onClick={() => onDelete(id)}
-              title="Delete"
-              className="rounded-full p-1 text-[#6B7280] hover:bg-[#FEE2E2] hover:text-[#DC2626]"
+              onClick={() => {
+                setShowMore((v) => !v);
+                setShowColors(false);
+              }}
+              className="rounded-full p-1.5 hover:bg-gray-100 text-gray-700"
+              title="More options"
             >
-              <Trash2 className="h-3 w-3" />
+              <MoreHorizontal className="w-3.5 h-3.5" />
             </button>
+
+            {showMore && (
+              <div className="absolute right-0 top-8 z-40 w-44 rounded-2xl border border-gray-200 bg-white p-1.5 shadow-xl text-xs text-gray-700">
+                <button
+                  onClick={() => {
+                    navigator.clipboard?.writeText(`${card.title}\n${card.body}`);
+                    setCopiedToast(true);
+                    setTimeout(() => setCopiedToast(false), 1200);
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  {copiedToast ? (
+                    <Check className="w-3.5 h-3.5 text-sky-700" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedToast ? 'Copied' : 'Copy text'}</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    const url = window.prompt('Attach reference URL:', card.sourceUrl || 'https://');
+                    if (url !== null) onUpdate(card.id, { sourceUrl: url, sourceLabel: url.replace(/^https?:\/\//, '').slice(0, 32) });
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  <span>Link URL</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    onUpdate(card.id, { saved: !card.saved });
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <Bookmark className="w-3.5 h-3.5" />
+                  <span>{card.saved ? 'Saved ✓' : 'Save note'}</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    onUpdate(card.id, { locked: !card.locked });
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  {card.locked ? (
+                    <Unlock className="w-3.5 h-3.5" />
+                  ) : (
+                    <Lock className="w-3.5 h-3.5" />
+                  )}
+                  <span>{card.locked ? 'Unlock' : 'Lock'}</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    const tag = window.prompt('Add tag (e.g. philosophy, math):');
+                    if (tag?.trim()) {
+                      onUpdate(card.id, {
+                        tags: [...new Set([...(card.tags || []), tag.trim()])],
+                      });
+                    }
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <Tag className="w-3.5 h-3.5" />
+                  <span>Tag</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    const cite = window.prompt('Citation anchor (e.g. Aristotle, Physics II.3):', card.sourceLabel || '');
+                    if (cite !== null) onUpdate(card.id, { sourceLabel: cite, kind: 'citation' });
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <Quote className="w-3.5 h-3.5" />
+                  <span>Cite</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    const blob = new Blob([`# ${card.title}\n\n${card.body}`], {
+                      type: 'text/markdown',
+                    });
+                    const a = document.createElement('a');
+                    a.href = URL.createObjectURL(blob);
+                    a.download = `${(card.title || 'note').toLowerCase().replace(/\s+/g, '-')}.md`;
+                    a.click();
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export .md</span>
+                </button>
+
+                <div className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-gray-500">
+                  <span className="flex items-center gap-2">
+                    <ArrowLeftRight className="w-3.5 h-3.5" />
+                    <span>Backlinks</span>
+                  </span>
+                  <span className="text-[11px] font-medium">{backlinkCount}</span>
+                </div>
+
+                <button
+                  onClick={() => {
+                    onUpdate(card.id, { hidden: true });
+                    setShowMore(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
+                >
+                  <EyeOff className="w-3.5 h-3.5" />
+                  <span>Hide</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Title */}
+      <input
+        type="text"
+        value={card.title}
+        readOnly={card.locked}
+        onMouseDown={(e) => e.stopPropagation()}
+        onChange={(e) =>
+          onUpdate(card.id, { title: e.target.value, updatedAt: Date.now() })
+        }
+        placeholder="Untitled"
+        className="w-full bg-transparent text-[15px] font-semibold leading-snug text-gray-900 placeholder:text-gray-400 focus:outline-none mb-1.5"
+      />
+
+      {/* Optional Visual Attachment */}
+      {card.imageUrl && (
+        <div className="mb-2.5 overflow-hidden rounded-xl border border-gray-200/70">
+          <img
+            src={card.imageUrl}
+            alt={card.title}
+            className="w-full max-h-48 object-cover"
+          />
+        </div>
+      )}
+
+      {/* Body with subtle scrollbar */}
+      <textarea
+        ref={bodyRef}
+        value={card.body}
+        readOnly={card.locked}
+        onMouseDown={(e) => e.stopPropagation()}
+        onChange={(e) => handleBodyChange(e.target.value)}
+        placeholder="/ to write   > for AI actions"
+        rows={4}
+        className="scrollbar-subtle w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-gray-700 placeholder:text-gray-400 focus:outline-none"
+      />
+
+      {/* "/" Markdown & LaTeX Menu OR ">" Inline AI Menu */}
+      {slashMenu && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="mt-1.5 rounded-2xl border border-gray-200 bg-white p-1.5 shadow-lg text-xs z-40"
+        >
+          <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-gray-400">
+            {slashMenu === '>' ? 'Ask Gemini Inline' : 'Formatting & LaTeX'}
+          </div>
+          {slashMenu === '/'
+            ? SLASH_ITEMS.map((item) => (
+                <button
+                  key={item.cmd}
+                  onClick={() => applySlashBlock(item.insert)}
+                  className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left hover:bg-gray-100 text-gray-700"
+                >
+                  <span>{item.label}</span>
+                  <span className="font-mono text-[10px] text-gray-400">
+                    {item.cmd}
+                  </span>
+                </button>
+              ))
+            : AI_TRIGGER_ITEMS.map((item) => (
+                <button
+                  key={item.cmd}
+                  onClick={() => triggerAICommand(item.cmd)}
+                  className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left hover:bg-sky-50 text-gray-700"
+                >
+                  <Sparkles className="w-3 h-3 text-sky-700 shrink-0" />
+                  <span>{busyCmd === item.cmd ? 'Running...' : item.label}</span>
+                </button>
+              ))}
+        </div>
+      )}
+
+      {/* Optional X-Ray Points */}
+      {card.xrayPoints && card.xrayPoints.length > 0 && (
+        <div className="mt-2.5 rounded-xl `bg-black/5` p-2.5 text-xs text-gray-700">
+          <ul className="list-disc pl-4 space-y-1">
+            {card.xrayPoints.map((pt, i) => (
+              <li key={i}>{pt}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* Optional 3-Box Micro-Flow */}
+      {card.microFlow && card.microFlow.length > 0 && (
+        <div className="mt-2.5 grid grid-cols-3 gap-1.5 text-[11px]">
+          {card.microFlow.map((node, idx) => (
+            <div
+              key={node.id || idx}
+              className="rounded-xl border border-gray-200/80 bg-white/70 p-2"
+            >
+              <div className="font-medium text-gray-800 truncate">
+                {node.label}
+              </div>
+              {node.detail && (
+                <div className="text-gray-500 line-clamp-2 mt-0.5">
+                  {node.detail}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Attached Voice Notes */}
+      {card.voiceNotes && card.voiceNotes.length > 0 && (
+        <div className="mt-2.5 space-y-1.5">
+          {card.voiceNotes.map((vn) => (
+            <div
+              key={vn.id}
+              onMouseDown={(e) => e.stopPropagation()}
+              className="flex items-center justify-between rounded-full border border-gray-200/80 bg-white/80 px-3 py-1 text-[11px] text-gray-700"
+            >
+              <span className="flex items-center gap-1.5 truncate">
+                <Volume2 className="w-3 h-3 text-gray-600 shrink-0" />
+                <span className="truncate">{vn.transcript}</span>
+              </span>
+              {vn.audioUrl && (
+                <audio controls src={vn.audioUrl} className="h-5 w-24 shrink-0" />
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Tags & Source Anchor Footer */}
+      {((card.tags && card.tags.length > 0) || card.sourceLabel) && (
+        <div className="mt-2.5 pt-2 border-t`border-black/[0.05] flex flex-wrap items-center justify-between gap-1 text-[11px] text-gray-400">
+          <div className="flex flex-wrap gap-1">
+            {card.tags?.map((t) => (
+              <span
+                key={t}
+                className="rounded-full`bg-black/[0.04] px-2 py-0.5 text-[10px] text-gray-600"
+              >
+                #{t}
+              </span>
+            ))}
+          </div>
+          {card.sourceUrl ? (
+            <a
+              href={card.sourceUrl}
+              target="_blank"
+              rel="noreferrer"
+              onMouseDown={(e) => e.stopPropagation()}
+              className="flex items-center gap-1 hover:text-sky-700 truncate max-w-44"
+            >
+              <ExternalLink className="w-3 h-3 shrink-0" />
+              <span className="truncate">{card.sourceLabel || card.sourceUrl}</span>
+            </a>
+          ) : (
+            <span className="truncate max-w-44">{card.sourceLabel || ''}</span>
           )}
         </div>
       )}
 
-      {/* Quiet External Header Above Top-Left Border */}
-      <div className="mb-1 flex items-center justify-between px-0.5">
-        <span className="truncate text-[10px] font-medium text-[#6B7280]">
-          {externalTitle}
-        </span>
-        {typeof d.sourceUrl === "string" && d.sourceUrl && (
-          <a
-            href={d.sourceUrl}
-            target="_blank"
-            rel="noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className="inline-flex items-center gap-0.5 text-[10px] font-medium text-[#374151] hover:underline"
+      {/* Quick Inline AI Strip when Triggered from Ask Gemini */}
+      {!isFullScreen && isSelected && !isMultiSelected && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="mt-2 flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity"
+        >
+          <button
+            onClick={() => onRunXRay(card.id)}
+            className="rounded-full border border-gray-200 bg-white/80 px-2 py-0.5 text-[10px] text-gray-600 hover:border-sky-700 hover:text-sky-800"
           >
-            Source <ArrowUpRight className="h-2.5 w-2.5" />
-          </a>
-        )}
-      </div>
+            3-pt X-Ray
+          </button>
+          <button
+            onClick={() => onRunMicroFlow(card.id)}
+            className="rounded-full border border-gray-200 bg-white/80 px-2 py-0.5 text-[10px] text-gray-600 hover:border-sky-700 hover:text-sky-800"
+          >
+            Micro-Flow
+          </button>
+        </div>
+      )}
 
-      {/* Standard-Height Craft Note / Clip Card */}
-      <div
-        className={`flex min-h-36 h-full flex-col justify-between rounded-xl border p-4 transition-all ${tint.bg} ${
-          selected
-            ? "border-[#1f2937] shadow-[0_6px_18px_rgba(17,24,39,0.08)]"
-            : `${tint.border} shadow-[0_1px_2px_rgba(16,24,40,0.04)] hover:border-[#9CA3AF]`
-        }`}
-      >
-        {/* 4-Way Connection Handles */}
-        <Handle
-          id="left"
-          type="source"
-          position={Position.Left}
-          className="h-2.5! w-2.5! border-2! border-white! bg-[#1f2937]!"
-        />
-        <Handle
-          id="right"
-          type="source"
-          position={Position.Right}
-          className="h-2.5! w-2.5! border-2! border-white! bg-[#1f2937]!"
-        />
-        <Handle
-          id="top"
-          type="source"
-          position={Position.Top}
-          className="h-2.5! w-2.5! border-2! border-white! bg-[#1f2937]!"
-        />
-        <Handle
-          id="bottom"
-          type="source"
-          position={Position.Bottom}
-          className="h-2.5! w-2.5! border-2! border-white! bg-[#1f2937]!"
-        />
-
-        {/* Manual Note Card with `//` Inline AI Cursor & `/` Block Menu */}
-        {nodeType === "note" && (
-          <div className="relative flex-1">
-            {isEditing ? (
-              <div className="nodrag space-y-2">
-                <input
-                  value={editTitle}
-                  onChange={(e) => setEditTitle(e.target.value)}
-                  placeholder="Note heading..."
-                  className="w-full border-b border-[#E5E7EB] bg-transparent pb-1 text-xs font-semibold text-[#111827] focus:border-[#1f2937] focus:outline-none"
-                />
-                <textarea
-                  autoFocus
-                  rows={4}
-                  value={editBody}
-                  onChange={(e) => handleBodyChange(e.target.value)}
-                  placeholder="Write here... Type // for AI or / for blocks"
-                  className="w-full resize-none rounded-lg border border-[#E5E7EB] bg-white/85 p-2 text-xs leading-relaxed text-[#111827] focus:border-[#1f2937] focus:outline-none"
-                />
-
-                {/* Inline AI Cursor Bar (`//`) */}
-                {aiTriggerOpen && (
-                  <div className="rounded-xl border border-[#1f2937] bg-white p-1.5 shadow-lg">
-                    <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#374151]">
-                      Inline AI Cursor
-                    </div>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        executeInlineCursorAI("sharpen");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                    >
-                      <Wand2 className="h-3.5 w-3.5 text-[#1f2937]" />
-                      Sharpen claim
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        executeInlineCursorAI("continue");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                    >
-                      <Sparkles className="h-3.5 w-3.5 text-[#1f2937]" />
-                      Continue thought
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        executeInlineCursorAI("counter");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                    >
-                      <Scale className="h-3.5 w-3.5 text-[#1f2937]" />
-                      Add counter-argument
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        executeInlineCursorAI("bullets");
-                      }}
-                      className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                    >
-                      <List className="h-3.5 w-3.5 text-[#1f2937]" />
-                      Structure as bullets
-                    </button>
-                  </div>
-                )}
-
-                {/* Notion-Style `/` Slash Block Menu */}
-                {slashFilter !== null && slashItems.length > 0 && (
-                  <div className="rounded-xl border border-[#E5E7EB] bg-white p-1 shadow-lg">
-                    <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#9CA3AF]">
-                      Insert Block
-                    </div>
-                    {slashItems.map((item) => {
-                      const Icon = item.icon;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            applySlashCommand(item.id);
-                          }}
-                          className="flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                        >
-                          <Icon className="h-3.5 w-3.5 text-[#4B5563]" />
-                          {item.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-[#9CA3AF]">
-                    {loadingAction === "inlineAI" ? "Thinking locally..." : "// AI · / Blocks"}
-                  </span>
-                  <button
-                    onClick={handleSaveEdit}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#1f2937] px-2.5 py-1 text-[11px] font-medium text-white"
-                  >
-                    <Check className="h-3 w-3" /> Done
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div
-                onDoubleClick={() => {
-                  setEditTitle((d.title as string) || "");
-                  setEditBody((d.content as string) || "");
-                  setIsEditing(true);
-                }}
-                className="h-full cursor-text"
-              >
-                {typeof d.title === "string" && d.title && (
-                  <h4 className="mb-1.5 text-xs font-semibold text-[#111827]">
-                    {d.title}
-                  </h4>
-                )}
-                <p className="whitespace-pre-wrap text-xs leading-relaxed text-[#374151]">
-                  {(d.content as string) || "Double-click to write, or type // for Inline AI..."}
-                </p>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Diagram Card */}
-        {nodeType === "diagram" && (
-          <div className="space-y-2">
-            {typeof d.imageBase64 === "string" && (
-              <img
-                src={d.imageBase64}
-                alt="Diagram"
-                className="max-h-36 w-full rounded-lg border border-[#E5E7EB] bg-white object-contain"
-              />
-            )}
-            <p className="font-serif text-xs font-medium leading-snug text-[#111827]">
-              {d.coreClaim as string}
-            </p>
-            {microFlow && (
-              <MicroFlowDiagram nodes={microFlow.nodes} edges={microFlow.edges} />
-            )}
-          </div>
-        )}
-
-        {/* Synthesized Full Document Card */}
-        {nodeType === "document" && (
-          <div className="space-y-2.5">
-            <h4 className="font-serif text-xs font-semibold leading-snug text-[#111827]">
-              {(d.title as string) || "Synthesized Research Note"}
-            </h4>
-            <p className="line-clamp-3 text-[11px] leading-relaxed text-[#4B5563]">
-              {((d.markdownContent as string) || "")
-                .replace(/^#+\s*/gm, "")
-                .slice(0, 150)}
-              ...
-            </p>
-            {onOpenDocument && (
-              <button
-                onClick={() => onOpenDocument(id)}
-                className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#1f2937] px-2.5 py-1.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
-              >
-                <FileText className="h-3 w-3" />
-                Open in Full Editor
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Clip / Concept Card */}
-        {nodeType === "concept" && (
-          <div className="flex-1">
-            {isEditing ? (
-              <div className="nodrag space-y-2">
-                <textarea
-                  autoFocus
-                  rows={3}
-                  value={editBody}
-                  onChange={(e) => handleBodyChange(e.target.value)}
-                  className="w-full resize-none rounded-lg border border-[#1f2937] bg-white p-2 font-serif text-xs leading-relaxed text-[#111827] focus:outline-none"
-                />
-                <div className="flex justify-end">
-                  <button
-                    onClick={handleSaveEdit}
-                    className="inline-flex items-center gap-1 rounded-lg bg-[#1f2937] px-2.5 py-1 text-[11px] font-medium text-white"
-                  >
-                    <Check className="h-3 w-3" /> Save
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <p
-                onDoubleClick={() => {
-                  setEditTitle((d.sourceTitle as string) || "");
-                  setEditBody((d.coreClaim as string) || "");
-                  setIsEditing(true);
-                }}
-                className="cursor-text font-serif text-xs font-medium leading-relaxed text-[#111827]"
-              >
-                {d.coreClaim as string}
-              </p>
-            )}
-
-            {showXRay && xrayBullets && (
-              <div className="mt-2.5 rounded-lg border border-[#E5E7EB] bg-white/85 p-2 text-[11px] text-[#374151]">
-                <ul className="list-disc space-y-1 pl-3.5 leading-snug">
-                  {xrayBullets.map((b, i) => (
-                    <li key={i}>{b}</li>
-                  ))}
-                </ul>
-                {xrayGlossary && xrayGlossary.length > 0 && (
-                  <div className="mt-1.5 border-t border-[#E5E7EB] pt-1.5 space-y-1">
-                    {xrayGlossary.map((g, i) => (
-                      <p key={i} className="text-[10px] leading-snug text-[#4B5563]">
-                        <strong className="font-semibold text-[#111827]">{g.term}:</strong>{" "}
-                        {g.definition}
-                      </p>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {showFlow && microFlow && (
-              <MicroFlowDiagram nodes={microFlow.nodes} edges={microFlow.edges} />
-            )}
-
-            {showRawQuote && typeof d.rawText === "string" && (
-              <blockquote className="mt-2.5 border-l-2 border-[#1f2937] pl-2 text-[11px] italic leading-relaxed text-[#4B5563]">
-                "{d.rawText}"
-              </blockquote>
-            )}
-          </div>
-        )}
-
-        {/* Compact Topic Tags */}
-        {entities.length > 0 && (
-          <div className="mt-3 flex flex-wrap gap-1">
-            {entities.map((tag) => (
-              <span
-                key={tag}
-                className="rounded-md bg-black/5 px-1.5 py-0.5 text-[10px] font-medium text-[#374151]"
-              >
-                #{tag}
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      {/* Subtle Bottom-Right Resize Handle */}
+      {!isFullScreen && !card.locked && (
+        <div
+          onMouseDown={startResize}
+          title="Drag to resize"
+          className="absolute bottom-2 right-2 h-3 w-3 cursor-nwse-resize opacity-0 group-hover:opacity-50 transition-opacity"
+        >
+          <svg viewBox="0 0 12 12" className="w-full h-full text-gray-500">
+            <path
+              d="M10 2L2 10M10 6L6 10"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+            />
+          </svg>
+        </div>
+      )}
     </div>
   );
+
+  if (isFullScreen) {
+    return (
+      <div
+        onClick={() => setIsFullScreen(false)}
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/25 p-6 backdrop-blur-xs"
+      >
+        <div onClick={(e) => e.stopPropagation()} className="w-full max-w-2xl">
+          {cardInner}
+        </div>
+      </div>
+    );
+  }
+
+  return cardInner;
 };

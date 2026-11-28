@@ -1,59 +1,34 @@
 @import "tailwindcss";
 
-:root {
-  color-scheme: light;
+@layer base {
+  body {
+    margin: 0;
+    background-color: #f9fafb;
+    color: #1f2937;
+    -webkit-font-smoothing: antialiased;
+  }
 }
 
-html,
-body,
-#root {
-  margin: 0;
-  padding: 0;
-  width: 100%;
-  height: 100%;
-  background-color: #f9fafb;
-  color: #111827;
-  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  -webkit-font-smoothing: antialiased;
+/* Subtle, minimal scrollbars for notes, boards, and drawers */
+.scrollbar-subtle::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
 }
 
-.font-serif {
-  font-family: "Lora", Georgia, serif;
+.scrollbar-subtle::-webkit-scrollbar-track {
+  background: transparent;
 }
 
-.font-mono {
-  font-family: "JetBrains Mono", monospace;
+.scrollbar-subtle::-webkit-scrollbar-thumb {
+  background: rgba(55, 65, 81, 0.16);
+  border-radius: 9999px;
 }
 
-/* Smooth #f9fafb light canvas — no grid */
-.react-flow,
-.react-flow__renderer,
-.react-flow__pane {
-  background-color: #f9fafb !important;
+.scrollbar-subtle::-webkit-scrollbar-thumb:hover {
+  background: rgba(55, 65, 81, 0.32);
 }
 
-.react-flow__attribution {
-  display: none !important;
-}
-
-.react-flow__handle {
-  opacity: 0;
-  transition: opacity 150ms ease, transform 150ms ease;
-}
-
-.react-flow__node:hover .react-flow__handle,
-.react-flow__node.selected .react-flow__handle,
-.react-flow__handle-connecting {
-  opacity: 1 !important;
-}
-
-.react-flow__edge-path {
-  stroke: #9ca3af;
-  stroke-width: 1.5px;
-}
-
-.react-flow__edge.selected .react-flow__edge-path,
-.react-flow__edge:hover .react-flow__edge-path {
-  stroke: #1f2937 !important;
-  stroke-width: 2.2px !important;
+.scrollbar-subtle {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(55, 65, 81, 0.18) transparent;
 }
