@@ -11,15 +11,12 @@ import {
   Highlighter,
   StickyNote,
   Quote,
-  Mic,
-  Square,
   Crop,
   Upload,
   Search,
   FolderOpen,
-  Sparkles,
   Maximize2,
-  Trash2,
+  Compass,
   History,
   ZoomIn,
   ZoomOut,
@@ -27,16 +24,22 @@ import {
   Redo2,
   HelpCircle,
   LayoutGrid,
-  Plus,
   MoreHorizontal,
   X,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpRight,
   Download,
   Pin,
   Bookmark,
   Tag,
   Layers,
-  Send,
+  Wand2,
+  GitBranch,
+  ImagePlus,
+  Table2,
+  Trash2,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AppViewMode,
@@ -44,50 +47,161 @@ import type {
   CardData,
   ConnectorEdge,
   DrawStroke,
+  HighlightZone,
   PastelTint,
   ResourceItem,
   SpatialBoard,
-  TopFilterTab,
 } from './types';
 import {
   analyzeUploadedImage,
   distillCapturedText,
   extractKeyPointsFromSource,
+  generateInteractiveContainer,
+  generateStructuredDiagram,
+  generateVisualIllustration,
   runInlineCursorAI,
-  runJargonXRay,
-  runMicroFlow,
   runScopedContextChat,
+  runSpatialTriangulation,
   synthesizeBoardBrief,
 } from './services/aiRouter';
-import { CanvasCard } from './components/CanvasCard';
+import { extractPdfContentAndVisuals } from './services/pdfExtractor';
+import {
+  CanvasCard,
+  PASTEL_BG,
+  PASTEL_SWATCHES,
+} from './components/CanvasCard';
 
 declare const chrome:
   | {
-      tabs?: { create: (opts: { url: string }) => void };
-      runtime?: { getURL: (path: string) => string };
+      tabs?: {
+        create: (opts: { url: string }) => void;
+        query: (
+          q: { active: boolean; currentWindow: boolean },
+          cb: (tabs: { id?: number; url?: string; title?: string }[]) => void
+        ) => void;
+      };
+      scripting?: {
+        executeScript: (opts: {
+          target: { tabId: number };
+          func: (...args: unknown[]) => unknown;
+          args?: unknown[];
+        }) => Promise<{ result?: unknown }[]>;
+      };
+      runtime?: {
+        getURL: (path: string) => string;
+        sendMessage: (
+          msg: unknown,
+          cb?: (resp: { ok?: boolean; dataUrl?: string; error?: string }) => void
+        ) => void;
+        onMessage?: {
+          addListener: (cb: (msg: Record<string, unknown>) => void) => void;
+          removeListener: (cb: (msg: Record<string, unknown>) => void) => void;
+        };
+      };
+      storage?: {
+        local?: {
+          get: (
+            keys: string[],
+            cb: (items: Record<string, unknown>) => void
+          ) => void;
+          set: (items: Record<string, unknown>) => void;
+        };
+        onChanged?: {
+          addListener: (
+            cb: (
+              changes: Record<string, { newValue?: unknown }>,
+              areaName: string
+            ) => void
+          ) => void;
+          removeListener: (
+            cb: (
+              changes: Record<string, { newValue?: unknown }>,
+              areaName: string
+            ) => void
+          ) => void;
+        };
+      };
     }
   | undefined;
 
-const STORAGE_KEY = 'weave_workspace_v3';
-const CHANNEL_NAME = 'weave_sync_channel_v3';
+const STORAGE_KEY = 'weave_workspace_v4';
+const CHANNEL_NAME = 'weave_sync_channel_v4';
 
-const PASTEL_BG: Record<PastelTint, string> = {
-  default: 'bg-white border-gray-200/90',
-  cream: 'bg-[#faf6ee] border-[#ebe2d1]',
-  pink: 'bg-[#fdf2f6] border-[#f4dce6]',
-  sky: 'bg-[#f1f7fb] border-[#d9e8f3]',
-  sage: 'bg-[#f2f7f3] border-[#dce8df]',
-  lavender: 'bg-[#f5f3fb] border-[#e4dff3]',
-};
+// Zero-Overlap + Spatial Board Containment Solver
+function resolveSpatialLayout(
+  items: CardData[],
+  boards: SpatialBoard[],
+  pinnedId?: string
+): { cards: CardData[]; boards: SpatialBoard[] } {
+  const nextCards = items.map((c) => ({ ...c }));
+  const nextBoards = boards.map((b) => ({ ...b }));
+  const gap = 20;
 
-const PASTEL_SWATCHES: { id: PastelTint; label: string; dot: string }[] = [
-  { id: 'default', label: 'Paper White', dot: 'bg-white' },
-  { id: 'cream', label: 'Warm Cream', dot: 'bg-[#f5ebd6]' },
-  { id: 'pink', label: 'Soft Blush', dot: 'bg-[#fadce8]' },
-  { id: 'sky', label: 'Pale Sky', dot: 'bg-[#d9ecf8]' },
-  { id: 'sage', label: 'Sage Mist', dot: 'bg-[#dcecdf]' },
-  { id: 'lavender', label: 'Soft Lavender', dot: 'bg-[#e6e0f8]' },
-];
+  // 1. Keep board-bound cards strictly inside their Spatial Board & auto-expand board
+  nextCards.forEach((c) => {
+    if (!c.boardId || c.hidden || c.inCaptureStream) return;
+    const b = nextBoards.find((board) => board.id === c.boardId);
+    if (!b) return;
+    const cw = c.width || 276;
+    const ch = c.height || 200;
+    c.x = Math.max(b.x + 20, c.x);
+    c.y = Math.max(b.y + 48, c.y);
+    if (c.x + cw + 20 > b.x + b.width) {
+      b.width = c.x + cw + 20 - b.x;
+    }
+    if (c.y + ch + 20 > b.y + b.height) {
+      b.height = c.y + ch + 20 - b.y;
+    }
+  });
+
+  // 2. Push overlapping cards apart cleanly
+  for (let pass = 0; pass < 8; pass++) {
+    let moved = false;
+    for (let i = 0; i < nextCards.length; i++) {
+      for (let j = i + 1; j < nextCards.length; j++) {
+        const a = nextCards[i];
+        const b = nextCards[j];
+        if (a.hidden || b.hidden || a.inCaptureStream || b.inCaptureStream) {
+          continue;
+        }
+        const aw = a.width || 276;
+        const ah = a.height || 200;
+        const bw = b.width || 276;
+        const bh = b.height || 200;
+
+        const overlapX = Math.min(a.x + aw + gap, b.x + bw + gap) - Math.max(a.x, b.x);
+        const overlapY = Math.min(a.y + ah + gap, b.y + bh + gap) - Math.max(a.y, b.y);
+
+        if (overlapX > 0 && overlapY > 0) {
+          moved = true;
+          const target = b.id === pinnedId ? a : b;
+          if (overlapX < overlapY) {
+            target.x += overlapX;
+          } else {
+            target.y += overlapY;
+          }
+
+          if (target.boardId) {
+            const parent = nextBoards.find((bd) => bd.id === target.boardId);
+            if (parent) {
+              parent.width = Math.max(
+                parent.width,
+                target.x + (target.width || 276) + 20 - parent.x
+              );
+              parent.height = Math.max(
+                parent.height,
+                target.y + (target.height || 200) + 20 - parent.y
+              );
+            }
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+
+  return { cards: nextCards, boards: nextBoards };
+}
 
 const WeaveLogo: React.FC = () => (
   <svg
@@ -96,7 +210,7 @@ const WeaveLogo: React.FC = () => (
     className="w-5 h-5 text-gray-800 shrink-0"
   >
     <path
-      d="M4 7C7.5 7 8.5 17 12 17C15.5 17 16.5 7 20 7"
+      d="M4 7C7.5 7 8.5 17 12 17C15.5 7 16.5 7 20 7"
       stroke="currentColor"
       strokeWidth="2"
       strokeLinecap="round"
@@ -117,12 +231,12 @@ export function App() {
     return params.get('mode') === 'sidepanel' ? 'sidepanel' : 'canvas';
   }, []);
 
-  // Start completely empty so user adds all notes & boards themselves
   const [viewMode, setViewMode] = useState<AppViewMode>(initialMode);
   const [cards, setCards] = useState<CardData[]>([]);
   const [boards, setBoards] = useState<SpatialBoard[]>([]);
   const [edges, setEdges] = useState<ConnectorEdge[]>([]);
   const [strokes, setStrokes] = useState<DrawStroke[]>([]);
+  const [highlights, setHighlights] = useState<HighlightZone[]>([]);
   const [resources, setResources] = useState<ResourceItem[]>([]);
 
   // Undo / Redo History
@@ -135,18 +249,23 @@ export function App() {
 
   // Canvas Tools & Navigation
   const [activeTool, setActiveTool] = useState<CanvasTool>('select');
-  const [topTab, setTopTab] = useState<TopFilterTab>('all');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
+  const [lassoBox, setLassoBox] = useState<{
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  } | null>(null);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [zoom, setZoom] = useState(1);
+  const [isSmoothMotion, setIsSmoothMotion] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
 
-  // Right Drawers (Library vs Boards vs Resources vs Help)
-  const [libraryOpen, setLibraryOpen] = useState(false);
-  const [librarySearch, setLibrarySearch] = useState('');
-  const [libraryFilter, setLibraryFilter] = useState<'all' | 'captured' | 'saved'>('all');
-  const [boardsDrawerOpen, setBoardsDrawerOpen] = useState(false);
+  // Docked Right Side Panels (Separate Chrome Captures vs Library)
+  const [rightPanel, setRightPanel] = useState<'none' | 'captures' | 'library'>('none');
+  const [panelSearch, setPanelSearch] = useState('');
   const [resourcesOpen, setResourcesOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -169,7 +288,7 @@ export function App() {
   const [canvasPromptInput, setCanvasPromptInput] = useState('');
   const [canvasPromptBusy, setCanvasPromptBusy] = useState(false);
 
-  // Scoped Context Chats (Board & Source Chats)
+  // Scoped Context Chats
   const [activeChatScope, setActiveChatScope] = useState<{
     id: string;
     title: string;
@@ -180,14 +299,19 @@ export function App() {
   const [chatInput, setChatInput] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
 
-  // Side Panel (Capture Panel) State
-  const [spMode, setSpMode] = useState<'note' | 'pen' | 'voice' | 'snap' | 'upload'>('note');
+  // Side Panel Capture Staging State
   const [spText, setSpText] = useState('');
+  const [spStagedSnips, setSpStagedSnips] = useState<
+    { id: string; text: string; sourceTitle: string; sourceUrl?: string }[]
+  >([]);
+  const [spStagedImages, setSpStagedImages] = useState<
+    { id: string; dataUrl: string; caption: string }[]
+  >([]);
+  const [spPenListening, setSpPenListening] = useState(false);
   const [spSelectedId, setSpSelectedId] = useState<string | null>(null);
   const [spGeminiInput, setSpGeminiInput] = useState('');
+  const [spStatusLabel, setSpStatusLabel] = useState<string | null>(null);
   const [spBusy, setSpBusy] = useState(false);
-  const [spRecording, setSpRecording] = useState(false);
-  const [spSlashMenu, setSpSlashMenu] = useState<'/' | '>' | null>(null);
 
   // Draft Studio State
   const [draftBoardId, setDraftBoardId] = useState<string>('');
@@ -200,28 +324,40 @@ export function App() {
   );
   const [draftBusy, setDraftBusy] = useState(false);
 
+  const htmlCanvasRef = useRef(null as HTMLCanvasElement | null);
   const isRemoteSyncRef = useRef(false);
   const channelRef = useRef(null as BroadcastChannel | null);
   const imageInputRef = useRef(null as HTMLInputElement | null);
   const uploadInputRef = useRef(null as HTMLInputElement | null);
-  const spRecorderRef = useRef(null as MediaRecorder | null);
-  const activeStrokeRef = useRef(null as DrawStroke | null);
 
+  // Load persisted workspace
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.cards)) setCards(parsed.cards);
-        if (Array.isArray(parsed.boards)) setBoards(parsed.boards);
-        if (Array.isArray(parsed.edges)) setEdges(parsed.edges);
-        if (Array.isArray(parsed.resources)) setResources(parsed.resources);
+    const applyState = (parsed: Record<string, unknown>) => {
+      if (Array.isArray(parsed.cards)) setCards(parsed.cards as CardData[]);
+      if (Array.isArray(parsed.boards)) setBoards(parsed.boards as SpatialBoard[]);
+      if (Array.isArray(parsed.edges)) setEdges(parsed.edges as ConnectorEdge[]);
+      if (Array.isArray(parsed.resources)) {
+        setResources(parsed.resources as ResourceItem[]);
       }
-    } catch {
-      // Ignore parse errors
+    };
+
+    if (chrome?.storage?.local) {
+      chrome.storage.local.get([STORAGE_KEY], (res) => {
+        if (res?.[STORAGE_KEY]) {
+          applyState(res[STORAGE_KEY] as Record<string, unknown>);
+        }
+      });
+    } else {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) applyState(JSON.parse(raw));
+      } catch {
+        // Ignore parse error
+      }
     }
   }, []);
 
+  // Cross-tab & Chrome Side Panel Sync
   useEffect(() => {
     const bc = new BroadcastChannel(CHANNEL_NAME);
     channelRef.current = bc;
@@ -234,7 +370,59 @@ export function App() {
         setResources(event.data.resources);
       }
     };
-    return () => bc.close();
+
+    const onChromeStorage = (
+      changes: Record<string, { newValue?: unknown }>,
+      area: string
+    ) => {
+      if (area === 'local' && changes[STORAGE_KEY]?.newValue) {
+        const next = changes[STORAGE_KEY].newValue as Record<string, unknown>;
+        isRemoteSyncRef.current = true;
+        if (Array.isArray(next.cards)) setCards(next.cards as CardData[]);
+        if (Array.isArray(next.boards)) setBoards(next.boards as SpatialBoard[]);
+        if (Array.isArray(next.edges)) setEdges(next.edges as ConnectorEdge[]);
+        if (Array.isArray(next.resources)) {
+          setResources(next.resources as ResourceItem[]);
+        }
+      }
+    };
+
+    chrome?.storage?.onChanged?.addListener(onChromeStorage);
+
+    const onRuntimeMsg = (msg: Record<string, unknown>) => {
+      if (msg.type === 'WEAVE_PEN_CAPTURED' && typeof msg.text === 'string') {
+        const selectedText = msg.text.trim();
+        if (!selectedText) return;
+        setSpStagedSnips((prev) => [
+          ...prev,
+          {
+            id: `snip-${Date.now()}`,
+            text: selectedText,
+            sourceTitle: String(msg.title || 'Web Selection'),
+            sourceUrl: String(msg.url || ''),
+          },
+        ]);
+      }
+
+      if (msg.type === 'WEAVE_SNAP_CAPTURED' && typeof msg.dataUrl === 'string') {
+        setSpStagedImages((prev) => [
+          ...prev,
+          {
+            id: `snap-${Date.now()}`,
+            dataUrl: msg.dataUrl as string,
+            caption: String(msg.title || 'Page Snap'),
+          },
+        ]);
+      }
+    };
+
+    chrome?.runtime?.onMessage?.addListener(onRuntimeMsg);
+
+    return () => {
+      bc.close();
+      chrome?.storage?.onChanged?.removeListener(onChromeStorage);
+      chrome?.runtime?.onMessage?.removeListener(onRuntimeMsg);
+    };
   }, []);
 
   useEffect(() => {
@@ -242,22 +430,161 @@ export function App() {
       isRemoteSyncRef.current = false;
       return;
     }
+    const payload = { cards, boards, edges, resources };
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ cards, boards, edges, resources })
-      );
-      channelRef.current?.postMessage({
-        type: 'SYNC_STATE',
-        cards,
-        boards,
-        edges,
-        resources,
-      });
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      channelRef.current?.postMessage({ type: 'SYNC_STATE', ...payload });
+      chrome?.storage?.local?.set({ [STORAGE_KEY]: payload });
     } catch {
       // Ignore quota errors
     }
   }, [cards, boards, edges, resources]);
+
+  // Escape key closes double-tap prompt or modals
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setCanvasPromptPos(null);
+        setSearchOpen(false);
+        setHelpOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // HTML5 <canvas> Renderer
+  useEffect(() => {
+    if (viewMode !== 'canvas') return;
+    const canvas = htmlCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, width, height);
+
+    const spacing = 24 * zoom;
+    const offsetX = ((pan.x % spacing) + spacing) % spacing;
+    const offsetY = ((pan.y % spacing) + spacing) % spacing;
+    ctx.fillStyle = 'rgba(107, 114, 128, 0.22)';
+    for (let x = offsetX; x < width; x += spacing) {
+      for (let y = offsetY; y < height; y += spacing) {
+        ctx.beginPath();
+        ctx.arc(x, y, 1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.translate(pan.x, pan.y);
+    ctx.scale(zoom, zoom);
+
+    highlights.forEach((hz) => {
+      ctx.fillStyle = 'rgba(245, 235, 214, 0.55)';
+      ctx.strokeStyle = 'rgba(156, 163, 175, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(hz.x, hz.y, hz.width, hz.height, 14);
+      ctx.fill();
+      ctx.stroke();
+    });
+
+    edges.forEach((edge) => {
+      const from = cards.find((c) => c.id === edge.fromCardId);
+      const to = cards.find((c) => c.id === edge.toCardId);
+      if (!from || !to) return;
+      const x1 = from.x + (from.width || 276) / 2;
+      const y1 = from.y + (from.height || 200) / 2;
+      const x2 = to.x + (to.width || 276) / 2;
+      const y2 = to.y + (to.height || 200) / 2;
+      const cx = (x1 + x2) / 2;
+
+      ctx.strokeStyle = '#4b5563';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.bezierCurveTo(cx, y1, cx, y2, x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = '#374151';
+      ctx.beginPath();
+      ctx.arc(x1, y1, 3, 0, Math.PI * 2);
+      ctx.arc(x2, y2, 3, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    strokes.forEach((st) => {
+      if (st.points.length < 2) return;
+      ctx.strokeStyle = '#374151';
+      ctx.lineWidth = 2;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(st.points[0].x, st.points[0].y);
+      for (let i = 1; i < st.points.length; i++) {
+        ctx.lineTo(st.points[i].x, st.points[i].y);
+      }
+      ctx.stroke();
+    });
+
+    if (lassoBox) {
+      ctx.fillStyle = 'rgba(55, 65, 81, 0.08)';
+      ctx.strokeStyle = '#374151';
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([4, 3]);
+      ctx.strokeRect(lassoBox.x, lassoBox.y, lassoBox.w, lassoBox.h);
+      ctx.fillRect(lassoBox.x, lassoBox.y, lassoBox.w, lassoBox.h);
+      ctx.setLineDash([]);
+    }
+
+    ctx.restore();
+  }, [viewMode, pan, zoom, edges, strokes, highlights, lassoBox, cards]);
+
+  const animateViewportTo = (nextPan: { x: number; y: number }, nextZoom = zoom) => {
+    setIsSmoothMotion(true);
+    setPan(nextPan);
+    setZoom(nextZoom);
+    setTimeout(() => setIsSmoothMotion(false), 320);
+  };
+
+  // Trackpad Pinch-to-Zoom & Wheel Pan/Zoom
+  const handleCanvasWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-weave-ui="true"]')) return;
+
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) {
+      const rect = e.currentTarget.getBoundingClientRect();
+      const pointerX = e.clientX - rect.left;
+      const pointerY = e.clientY - rect.top;
+      const worldX = (pointerX - pan.x) / zoom;
+      const worldY = (pointerY - pan.y) / zoom;
+
+      const factor = e.deltaY < 0 ? 1.08 : 0.92;
+      const nextZoom = Math.min(2.2, Math.max(0.35, +(zoom * factor).toFixed(3)));
+      setZoom(nextZoom);
+      setPan({
+        x: pointerX - worldX * nextZoom,
+        y: pointerY - worldY * nextZoom,
+      });
+    } else {
+      setPan((p) => ({
+        x: p.x - e.deltaX,
+        y: p.y - e.deltaY,
+      }));
+    }
+  };
 
   const pushHistory = () => {
     setPast((p) => [...p.slice(-19), { cards, boards, edges }]);
@@ -294,6 +621,14 @@ export function App() {
     );
   };
 
+  const enforceSpatialLayout = (pinnedId?: string) => {
+    setIsSmoothMotion(true);
+    const resolved = resolveSpatialLayout(cards, boards, pinnedId);
+    setCards(resolved.cards);
+    setBoards(resolved.boards);
+    setTimeout(() => setIsSmoothMotion(false), 260);
+  };
+
   const deleteCard = (cardId: string) => {
     pushHistory();
     setCards((prev) => prev.filter((c) => c.id !== cardId));
@@ -307,17 +642,24 @@ export function App() {
     const src = cards.find((c) => c.id === cardId);
     if (!src) return;
     pushHistory();
-    setCards((prev) => [
-      ...prev,
-      {
-        ...src,
-        id: `card-${Date.now()}`,
-        x: src.x + 28,
-        y: src.y + 28,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ]);
+    const copyId = `card-${Date.now()}`;
+    const resolved = resolveSpatialLayout(
+      [
+        ...cards,
+        {
+          ...src,
+          id: copyId,
+          x: src.x + 296,
+          y: src.y,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ],
+      boards,
+      copyId
+    );
+    setCards(resolved.cards);
+    setBoards(resolved.boards);
   };
 
   const createNote = (params: {
@@ -327,25 +669,29 @@ export function App() {
     body?: string;
     tint?: PastelTint;
     kind?: CardData['kind'];
-    inLibraryOnly?: boolean;
+    inCaptureStream?: boolean;
   }) => {
     pushHistory();
+    const newId = `card-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     const newCard: CardData = {
-      id: `card-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: newId,
       title: params.title ?? '',
       body: params.body ?? '',
       kind: params.kind ?? 'note',
-      x: params.x ?? 220 - pan.x + (cards.length % 4) * 32,
-      y: params.y ?? 160 - pan.y + (cards.length % 4) * 32,
-      width: 272,
+      x: params.x ?? 220 - pan.x,
+      y: params.y ?? 150 - pan.y,
+      width: 276,
       height: 200,
       tint: params.tint ?? 'default',
-      inLibraryOnly: params.inLibraryOnly,
+      inCaptureStream: params.inCaptureStream,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
-    setCards((prev) => [newCard, ...prev]);
-    setSelectedIds([newCard.id]);
+    const resolved = resolveSpatialLayout([newCard, ...cards], boards, newId);
+    setCards(resolved.cards);
+    setBoards(resolved.boards);
+    setSelectedIds([newId]);
+    setSelectedBoardId(null);
     return newCard;
   };
 
@@ -355,51 +701,244 @@ export function App() {
       id: `board-${Date.now()}`,
       title,
       x: x ?? 200 - pan.x,
-      y: y ?? 140 - pan.y,
-      width: 560,
-      height: 400,
+      y: y ?? 130 - pan.y,
+      width: 620,
+      height: 440,
       tint: 'default',
     };
     setBoards((prev) => [...prev, b]);
+    setSelectedBoardId(b.id);
+    setSelectedIds([]);
     return b;
   };
 
   const alignToGrid = () => {
     pushHistory();
+    setIsSmoothMotion(true);
     const cols = 3;
-    setCards((prev) =>
-      prev.map((c, idx) => ({
-        ...c,
-        x: 140 + (idx % cols) * 300,
-        y: 130 + Math.floor(idx / cols) * 230,
-      }))
+    let visibleIdx = 0;
+    const nextCards = cards.map((c) => {
+      if (c.hidden || c.inCaptureStream) return c;
+      const pos = {
+        x: 140 + (visibleIdx % cols) * 300,
+        y: 120 + Math.floor(visibleIdx / cols) * 230,
+      };
+      visibleIdx++;
+      return { ...c, ...pos };
+    });
+    const resolved = resolveSpatialLayout(nextCards, boards);
+    setCards(resolved.cards);
+    setBoards(resolved.boards);
+    setTimeout(() => setIsSmoothMotion(false), 300);
+  };
+
+  const groupSelectedIntoBoard = () => {
+    const chosen = cards.filter((c) => selectedIds.includes(c.id));
+    if (chosen.length === 0) return;
+    pushHistory();
+    setIsSmoothMotion(true);
+    const cols = Math.min(3, Math.max(2, Math.ceil(Math.sqrt(chosen.length))));
+    const baseX = Math.min(...chosen.map((c) => c.x));
+    const baseY = Math.min(...chosen.map((c) => c.y));
+    const boardW = cols * 296 + 36;
+    const rows = Math.ceil(chosen.length / cols);
+    const boardH = rows * 224 + 68;
+
+    const newBoard: SpatialBoard = {
+      id: `board-${Date.now()}`,
+      title: 'Spatial Board',
+      x: baseX,
+      y: baseY,
+      width: boardW,
+      height: boardH,
+      tint: 'default',
+    };
+    const nextBoards = [...boards, newBoard];
+
+    const idToSlot = new Map<string, { x: number; y: number }>();
+    chosen.forEach((c, idx) => {
+      idToSlot.set(c.id, {
+        x: baseX + 24 + (idx % cols) * 296,
+        y: baseY + 52 + Math.floor(idx / cols) * 224,
+      });
+    });
+
+    const nextCards = cards.map((c) => {
+      const slot = idToSlot.get(c.id);
+      return slot ? { ...c, ...slot, boardId: newBoard.id } : c;
+    });
+
+    const resolved = resolveSpatialLayout(nextCards, nextBoards);
+    setBoards(resolved.boards);
+    setCards(resolved.cards);
+    setSelectedIds([]);
+    setSelectedBoardId(newBoard.id);
+    setTimeout(() => setIsSmoothMotion(false), 300);
+  };
+
+  const generateFromSelectedNotes = async (kind: 'diagram' | 'image') => {
+    const chosen = cards.filter((c) => selectedIds.includes(c.id));
+    if (chosen.length === 0) return;
+    const combined = chosen.map((c) => `${c.title}: ${c.body}`).join('\n\n');
+    const rightEdge = Math.max(...chosen.map((c) => c.x + (c.width || 276))) + 28;
+    const topEdge = Math.min(...chosen.map((c) => c.y));
+
+    const sk = createNote({
+      x: rightEdge,
+      y: topEdge,
+      title: kind === 'diagram' ? 'Synthesizing diagram...' : 'Generating visual...',
+      body: '',
+      tint: 'cream',
+    });
+    updateCard(sk.id, { isSkeleton: true });
+
+    if (kind === 'diagram') {
+      const diag = await generateStructuredDiagram(combined);
+      updateCard(sk.id, {
+        title: diag.title,
+        body: '',
+        kind: 'diagram',
+        diagramNodes: diag.nodes,
+        isSkeleton: false,
+        aiGenerated: true,
+        inferenceSource: diag.source,
+      });
+    } else {
+      const vis = await generateVisualIllustration(
+        chosen[0]?.title || combined.slice(0, 80)
+      );
+      updateCard(sk.id, {
+        title: vis.title,
+        body: vis.caption,
+        kind: 'image',
+        imageUrl: vis.imageUrl,
+        isSkeleton: false,
+        aiGenerated: true,
+        inferenceSource: vis.source,
+      });
+    }
+    enforceSpatialLayout(sk.id);
+  };
+
+  const connectAllSelected = () => {
+    if (selectedIds.length < 2) return;
+    pushHistory();
+    const newEdges: ConnectorEdge[] = [];
+    for (let i = 0; i < selectedIds.length - 1; i++) {
+      newEdges.push({
+        id: `edge-${Date.now()}-${i}`,
+        fromCardId: selectedIds[i],
+        toCardId: selectedIds[i + 1],
+      });
+    }
+    setEdges((prev) => [...prev, ...newEdges]);
+  };
+
+  const createDraftCardInBoard = async (board: SpatialBoard) => {
+    const boardCards = cards.filter(
+      (c) =>
+        !c.inCaptureStream &&
+        c.kind !== 'draft' &&
+        (c.boardId === board.id ||
+          (c.x >= board.x - 30 &&
+            c.x <= board.x + board.width &&
+            c.y >= board.y - 30 &&
+            c.y <= board.y + board.height))
     );
+    const sourceSet = boardCards.length
+      ? boardCards
+      : cards.filter((c) => !c.inCaptureStream).slice(0, 4);
+
+    setBoards((prev) =>
+      prev.map((b) =>
+        b.id === board.id ? { ...b, height: Math.max(b.height, 580) } : b
+      )
+    );
+
+    const draftCard = createNote({
+      x: board.x + 24,
+      y: board.y + board.height - 220,
+      title: `${board.title} — Draft`,
+      body: 'Synthesizing board notes and visuals...',
+      kind: 'draft',
+      tint: 'cream',
+    });
+    updateCard(draftCard.id, { boardId: board.id, isSkeleton: true });
+
+    const res = await synthesizeBoardBrief({
+      boardTitle: board.title,
+      cards: sourceSet,
+    });
+
+    const embeddedImages = sourceSet
+      .filter((c) => Boolean(c.imageUrl))
+      .map((c) => ({
+        url: c.imageUrl as string,
+        caption: c.title || 'Captured figure',
+      }));
+
+    updateCard(draftCard.id, {
+      body: res.markdown.replace(/[#*]/g, '').slice(0, 260) + '...',
+      attachedImages: embeddedImages,
+      draftMarkdown: res.markdown,
+      draftCitations: res.citations,
+      isSkeleton: false,
+      aiGenerated: true,
+      inferenceSource: res.source,
+    });
+    enforceSpatialLayout(draftCard.id);
   };
 
-  // Card AI Handlers
-  const handleRunXRay = async (cardId: string) => {
-    const c = cards.find((item) => item.id === cardId);
-    if (!c) return;
-    const { points, source } = await runJargonXRay(`${c.title}. ${c.body}`);
-    updateCard(cardId, { xrayPoints: points, inferenceSource: source });
-  };
-
-  const handleRunMicroFlow = async (cardId: string) => {
-    const c = cards.find((item) => item.id === cardId);
-    if (!c) return;
-    const { nodes, source } = await runMicroFlow(`${c.title}. ${c.body}`);
-    updateCard(cardId, { microFlow: nodes, inferenceSource: source });
-  };
-
-  const handleRunInlineCommand = async (
+  const handleRunCardAction = async (
     cardId: string,
-    cmd: 'simplify' | 'distill' | 'continue' | 'counter' | 'questions' | 'latex'
+    cmd:
+      | 'summarize'
+      | 'continue'
+      | 'counter'
+      | 'questions'
+      | 'latex'
+      | 'diagram'
+      | 'image'
+      | 'interactive'
   ) => {
     const c = cards.find((item) => item.id === cardId);
     if (!c) return;
+    const text = c.body || c.title;
+
+    if (cmd === 'diagram') {
+      const diag = await generateStructuredDiagram(text);
+      updateCard(cardId, {
+        diagramNodes: diag.nodes,
+        aiGenerated: true,
+        inferenceSource: diag.source,
+      });
+      return;
+    }
+
+    if (cmd === 'image') {
+      const vis = await generateVisualIllustration(text);
+      updateCard(cardId, {
+        imageUrl: vis.imageUrl,
+        showMediaPlaceholder: false,
+        aiGenerated: true,
+        inferenceSource: vis.source,
+      });
+      return;
+    }
+
+    if (cmd === 'interactive') {
+      const widgetRes = await generateInteractiveContainer(text);
+      updateCard(cardId, {
+        interactiveData: widgetRes.widget,
+        aiGenerated: true,
+        inferenceSource: widgetRes.source,
+      });
+      return;
+    }
+
     const { output, source } = await runInlineCursorAI({
       command: cmd,
-      text: c.body || c.title,
+      text,
     });
     updateCard(cardId, {
       body:
@@ -412,32 +951,377 @@ export function App() {
     });
   };
 
-  // Side Panel Add Note
-  const handleSidePanelAdd = async () => {
-    const raw = spText.trim();
-    if (!raw) return;
-    setSpText('');
-    const created = createNote({
-      title: 'Note',
-      body: raw,
-      tint: spMode === 'pen' ? 'cream' : 'default',
-      inLibraryOnly: true,
-    });
-    setSpSelectedId(created.id);
-    setSpBusy(true);
-    try {
-      const { title, body, source } = await distillCapturedText(raw);
-      updateCard(created.id, {
-        title,
-        body,
-        inferenceSource: source,
+  // =========================================================================
+  // CHROME SIDE PANEL CAPTURE ACTIONS
+  // =========================================================================
+  const toggleWebpagePen = () => {
+    const next = !spPenListening;
+    setSpPenListening(next);
+    if (!chrome?.tabs?.query || !chrome?.scripting?.executeScript) return;
+
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tabId = tabs[0]?.id;
+      if (!tabId) return;
+      chrome.scripting?.executeScript({
+        target: { tabId },
+        args: [next],
+        func: (enabled: unknown) => {
+          const w = window as unknown as {
+            __weavePenHandler?: () => void;
+            __weavePenBanner?: HTMLElement;
+          };
+          if (w.__weavePenHandler) {
+            document.removeEventListener('mouseup', w.__weavePenHandler);
+            delete w.__weavePenHandler;
+          }
+          if (w.__weavePenBanner) {
+            w.__weavePenBanner.remove();
+            delete w.__weavePenBanner;
+          }
+          if (enabled) {
+            const banner = document.createElement('div');
+            banner.textContent = 'Weave Pen active — select any text on this page';
+            banner.style.cssText =
+              'position:fixed;bottom:16px;right:16px;z-index:2147483647;background:#1f2937;color:#fff;font:12px/1.4 sans-serif;padding:8px 14px;border-radius:9999px;box-shadow:0 4px 14px rgba(0,0,0,0.2);';
+            document.body.appendChild(banner);
+            w.__weavePenBanner = banner;
+
+            w.__weavePenHandler = () => {
+              const sel = window.getSelection()?.toString().trim();
+              if (sel && sel.length > 2) {
+                chrome?.runtime?.sendMessage({
+                  type: 'WEAVE_PEN_CAPTURED',
+                  text: sel,
+                  title: document.title,
+                  url: window.location.href,
+                });
+              }
+            };
+            document.addEventListener('mouseup', w.__weavePenHandler);
+          }
+        },
       });
+    });
+  };
+
+  const triggerWebpageSnap = () => {
+    if (
+      !chrome?.runtime?.sendMessage ||
+      !chrome?.tabs?.query ||
+      !chrome?.scripting?.executeScript
+    ) {
+      uploadInputRef.current?.click();
+      return;
+    }
+
+    setSpStatusLabel('Drag on page to crop...');
+    chrome.runtime.sendMessage({ type: 'WEAVE_CAPTURE_VISIBLE_TAB' }, (resp) => {
+      if (!resp?.ok || !resp.dataUrl) {
+        setSpStatusLabel(null);
+        return;
+      }
+      const fullShot = resp.dataUrl;
+      chrome.tabs?.query({ active: true, currentWindow: true }, (tabs) => {
+        const tabId = tabs[0]?.id;
+        if (!tabId) {
+          setSpStatusLabel(null);
+          return;
+        }
+        chrome.scripting?.executeScript({
+          target: { tabId },
+          args: [fullShot, tabs[0]?.title || 'Page Snap'],
+          func: (shotUrl: unknown, pageTitle: unknown) => {
+            const existing = document.getElementById('__weave_snap_overlay');
+            if (existing) existing.remove();
+
+            const overlay = document.createElement('div');
+            overlay.id = '__weave_snap_overlay';
+            overlay.style.cssText =
+              'position:fixed;inset:0;z-index:2147483647;cursor:crosshair;background:rgba(17,24,39,0.25);';
+            const box = document.createElement('div');
+            box.style.cssText =
+              'position:fixed;border:1.5px solid #ffffff;background:rgba(255,255,255,0.12);pointer-events:none;display:none;';
+            overlay.appendChild(box);
+            document.body.appendChild(overlay);
+
+            let sx = 0;
+            let sy = 0;
+            let dragging = false;
+
+            overlay.onmousedown = (e) => {
+              dragging = true;
+              sx = e.clientX;
+              sy = e.clientY;
+              box.style.display = 'block';
+              box.style.left = `${sx}px`;
+              box.style.top = `${sy}px`;
+              box.style.width = '0px';
+              box.style.height = '0px';
+            };
+            overlay.onmousemove = (e) => {
+              if (!dragging) return;
+              const x = Math.min(sx, e.clientX);
+              const y = Math.min(sy, e.clientY);
+              const w = Math.abs(e.clientX - sx);
+              const h = Math.abs(e.clientY - sy);
+              box.style.left = `${x}px`;
+              box.style.top = `${y}px`;
+              box.style.width = `${w}px`;
+              box.style.height = `${h}px`;
+            };
+            overlay.onmouseup = (e) => {
+              dragging = false;
+              const x = Math.min(sx, e.clientX);
+              const y = Math.min(sy, e.clientY);
+              const w = Math.abs(e.clientX - sx);
+              const h = Math.abs(e.clientY - sy);
+              overlay.remove();
+              if (w < 10 || h < 10) return;
+
+              const img = new Image();
+              img.onload = () => {
+                const scaleX = img.width / window.innerWidth;
+                const scaleY = img.height / window.innerHeight;
+                const c = document.createElement('canvas');
+                c.width = w * scaleX;
+                c.height = h * scaleY;
+                const ctx = c.getContext('2d');
+                ctx?.drawImage(
+                  img,
+                  x * scaleX,
+                  y * scaleY,
+                  w * scaleX,
+                  h * scaleY,
+                  0,
+                  0,
+                  c.width,
+                  c.height
+                );
+                chrome?.runtime?.sendMessage({
+                  type: 'WEAVE_SNAP_CAPTURED',
+                  dataUrl: c.toDataURL('image/png'),
+                  title: String(pageTitle),
+                });
+              };
+              img.src = String(shotUrl);
+            };
+          },
+        });
+        setSpStatusLabel(null);
+      });
+    });
+  };
+
+  const commitSidePanelComposer = async (useGemini: boolean) => {
+    const manualText = spText.trim();
+    const snipsText = spStagedSnips.map((s) => `- ${s.text}`).join('\n');
+    const combinedRaw = [manualText, snipsText].filter(Boolean).join('\n\n');
+    if (!combinedRaw && spStagedImages.length === 0) return;
+
+    const firstSource =
+      spStagedSnips[0]?.sourceTitle || spStagedImages[0]?.caption || 'Capture Note';
+    const firstUrl = spStagedSnips[0]?.sourceUrl;
+    const primaryImage = spStagedImages[0]?.dataUrl;
+    const extraImages = spStagedImages.slice(1).map((img) => ({
+      url: img.dataUrl,
+      caption: img.caption,
+    }));
+
+    setSpText('');
+    setSpStagedSnips([]);
+    setSpStagedImages([]);
+
+    if (!useGemini) {
+      const created = createNote({
+        title: firstSource.slice(0, 48),
+        body: combinedRaw || 'Captured visual note',
+        tint: 'cream',
+        inCaptureStream: true,
+      });
+      updateCard(created.id, {
+        sourceUrl: firstUrl,
+        sourceLabel: firstSource,
+        imageUrl: primaryImage,
+        attachedImages: extraImages.length ? extraImages : undefined,
+      });
+      setSpSelectedId(created.id);
+      return;
+    }
+
+    setSpBusy(true);
+    const sk = createNote({
+      title: 'Synthesizing note...',
+      body: '',
+      tint: 'cream',
+      inCaptureStream: true,
+    });
+    updateCard(sk.id, { isSkeleton: true });
+
+    try {
+      let finalTitle = firstSource.slice(0, 48);
+      let finalBody = combinedRaw;
+
+      if (combinedRaw) {
+        const res = await distillCapturedText(combinedRaw, firstSource);
+        finalTitle = res.title;
+        finalBody = res.body;
+      } else if (primaryImage) {
+        const imgRes = await analyzeUploadedImage({
+          dataUrl: primaryImage,
+          fileName: firstSource,
+        });
+        finalTitle = imgRes.title;
+        finalBody = imgRes.body;
+      }
+
+      updateCard(sk.id, {
+        title: finalTitle,
+        body: finalBody,
+        imageUrl: primaryImage,
+        attachedImages: extraImages.length ? extraImages : undefined,
+        sourceUrl: firstUrl,
+        sourceLabel: firstSource,
+        isSkeleton: false,
+        aiGenerated: true,
+        inferenceSource: 'ON_DEVICE',
+      });
+      setSpSelectedId(sk.id);
     } finally {
       setSpBusy(false);
     }
   };
 
-  // Side Panel Bottom "Ask Gemini Nano" Pill
+  const handlePdfOrUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    inCaptureStream = true
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSpBusy(true);
+
+    if (chrome?.tabs?.query && chrome?.scripting?.executeScript) {
+      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+        const tabId = tabs[0]?.id;
+        if (!tabId) return;
+        chrome.scripting?.executeScript({
+          target: { tabId },
+          func: () => {
+            let step = 0;
+            const timer = setInterval(() => {
+              window.scrollBy({ top: 380, behavior: 'smooth' });
+              step++;
+              if (step >= 5) clearInterval(timer);
+            }, 400);
+          },
+        });
+      });
+    }
+
+    try {
+      if (file.type.startsWith('image/')) {
+        const reader = new FileReader();
+        reader.onload = async () => {
+          const dataUrl = String(reader.result || '');
+          const note = createNote({
+            title: 'Analyzing image...',
+            body: '',
+            kind: 'image',
+            inCaptureStream,
+          });
+          updateCard(note.id, { imageUrl: dataUrl, isSkeleton: true });
+          const res = await analyzeUploadedImage({ dataUrl, fileName: file.name });
+          updateCard(note.id, {
+            title: res.title,
+            body: res.body,
+            isSkeleton: false,
+            aiGenerated: true,
+            inferenceSource: res.source,
+          });
+          setResources((prev) => [
+            {
+              id: `res-${Date.now()}`,
+              name: file.name,
+              type: 'image',
+              anchor: 'Image',
+              cardId: note.id,
+              addedAt: Date.now(),
+            },
+            ...prev,
+          ]);
+        };
+        reader.readAsDataURL(file);
+        return;
+      }
+
+      if (file.name.toLowerCase().endsWith('.pdf')) {
+        const sk = createNote({
+          title: `Reading ${file.name}...`,
+          body: '',
+          inCaptureStream,
+        });
+        updateCard(sk.id, { isSkeleton: true });
+
+        const extracted = await extractPdfContentAndVisuals(file, (pg, total) => {
+          setSpStatusLabel(`Scanning page ${pg} of ${total}...`);
+        });
+
+        setSpStatusLabel('Distilling key points...');
+        const points = await extractKeyPointsFromSource({
+          sourceText: extracted.fullText,
+          sourceLabel: file.name,
+        });
+
+        setCards((prev) => prev.filter((c) => c.id !== sk.id));
+
+        points.forEach((pt, idx) => {
+          const preview = extracted.pagePreviews[idx];
+          const note = createNote({
+            title: pt.title,
+            body: pt.body,
+            tint: idx % 2 === 0 ? 'cream' : 'sky',
+            inCaptureStream,
+          });
+          updateCard(note.id, {
+            imageUrl: preview?.dataUrl,
+            sourceLabel: `${file.name} · p. ${preview?.pageNum || idx + 1}`,
+            aiGenerated: true,
+            inferenceSource: 'ON_DEVICE',
+          });
+        });
+
+        setResources((prev) => [
+          {
+            id: `res-${Date.now()}`,
+            name: file.name,
+            type: 'pdf',
+            anchor: `${extracted.pageCount} pages`,
+            addedAt: Date.now(),
+          },
+          ...prev,
+        ]);
+      } else {
+        const plain = await file.text();
+        const points = await extractKeyPointsFromSource({
+          sourceText: plain,
+          sourceLabel: file.name,
+        });
+        points.forEach((pt, idx) => {
+          const note = createNote({
+            title: pt.title,
+            body: pt.body,
+            tint: idx % 2 === 0 ? 'cream' : 'sage',
+            inCaptureStream,
+          });
+          updateCard(note.id, { sourceLabel: file.name, aiGenerated: true });
+        });
+      }
+    } finally {
+      setSpStatusLabel(null);
+      setSpBusy(false);
+      e.target.value = '';
+    }
+  };
+
   const handleSidePanelAskGemini = async (e: React.FormEvent) => {
     e.preventDefault();
     const query = spGeminiInput.trim();
@@ -445,11 +1329,7 @@ export function App() {
     setSpGeminiInput('');
     setSpBusy(true);
 
-    const sk = createNote({
-      title: 'Thinking...',
-      body: '',
-      inLibraryOnly: true,
-    });
+    const sk = createNote({ title: 'Thinking...', body: '', inCaptureStream: true });
     updateCard(sk.id, { isSkeleton: true });
 
     try {
@@ -459,14 +1339,12 @@ export function App() {
         sourceLabel: 'Capture Session',
       });
       setCards((prev) => prev.filter((c) => c.id !== sk.id));
-      items.forEach((it, i) => {
+      items.forEach((it) => {
         const added = createNote({
           title: it.title,
           body: it.body,
           tint: 'sky',
-          inLibraryOnly: true,
-          x: 160 + i * 290,
-          y: 160,
+          inCaptureStream: true,
         });
         updateCard(added.id, { aiGenerated: true, inferenceSource: 'ON_DEVICE' });
       });
@@ -475,149 +1353,27 @@ export function App() {
     }
   };
 
-  // Side Panel Voice Recorder
-  const toggleSidePanelVoice = async () => {
-    if (spRecording) {
-      spRecorderRef.current?.stop();
-      setSpRecording(false);
+  const openDraftStudio = async (boardId?: string, existingDraftCard?: CardData) => {
+    if (existingDraftCard?.draftMarkdown) {
+      setDraftBoardId(existingDraftCard.boardId || '');
+      setDraftMarkdown(existingDraftCard.draftMarkdown);
+      setDraftCitations(existingDraftCard.draftCitations || []);
+      setViewMode('draft');
       return;
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      const chunks: Blob[] = [];
-      const start = Date.now();
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
-      };
-      recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunks, { type: 'audio/webm' });
-        const audioUrl = URL.createObjectURL(blob);
-        const dur = Math.max(1, Math.round((Date.now() - start) / 1000));
-        const note = createNote({
-          title: 'Voice Note',
-          body: 'Spoken reasoning attached.',
-          tint: 'lavender',
-          inLibraryOnly: true,
-        });
-        updateCard(note.id, {
-          voiceNotes: [
-            {
-              id: `vn-${Date.now()}`,
-              audioUrl,
-              transcript: `Voice memo (${dur}s)`,
-              durationSec: dur,
-              createdAt: Date.now(),
-            },
-          ],
-        });
-        setResources((prev) => [
-          {
-            id: `res-${Date.now()}`,
-            name: `Voice Memo (${dur}s)`,
-            type: 'voice',
-            anchor: 'Audio capture',
-            cardId: note.id,
-            addedAt: Date.now(),
-          },
-          ...prev,
-        ]);
-      };
-      spRecorderRef.current = recorder;
-      recorder.start();
-      setSpRecording(true);
-    } catch {
-      const note = createNote({
-        title: 'Voice Reasoning',
-        body: 'Spoken explanation note.',
-        tint: 'lavender',
-        inLibraryOnly: true,
-      });
-      setSpSelectedId(note.id);
-    }
-  };
 
-  // Upload PDF / Document / Image
-  const handleFileUpload = async (
-    e: React.ChangeEvent<HTMLInputElement>,
-    targetLibraryOnly = false
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.type.startsWith('image/')) {
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const dataUrl = String(reader.result || '');
-        const note = createNote({
-          title: 'Analyzing visual...',
-          body: '',
-          kind: 'diagram',
-          inLibraryOnly: targetLibraryOnly,
-        });
-        updateCard(note.id, { imageUrl: dataUrl, isSkeleton: true });
-        const res = await analyzeUploadedImage({ dataUrl, fileName: file.name });
-        updateCard(note.id, {
-          title: res.title,
-          body: res.body,
-          isSkeleton: false,
-          aiGenerated: true,
-          inferenceSource: res.source,
-        });
-        setResources((prev) => [
-          {
-            id: `res-${Date.now()}`,
-            name: file.name,
-            type: 'image',
-            anchor: 'Image resource',
-            cardId: note.id,
-            addedAt: Date.now(),
-          },
-          ...prev,
-        ]);
-      };
-      reader.readAsDataURL(file);
-    } else {
-      const raw = await file.text().catch(() => '');
-      const clean =
-        raw.replace(/[^\x20-\x7E\n]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 3500) ||
-        `Imported resource: ${file.name}`;
-      const note = createNote({
-        title: file.name,
-        body: clean.slice(0, 320),
-        tint: 'cream',
-        inLibraryOnly: targetLibraryOnly,
-      });
-      updateCard(note.id, { sourceLabel: `${file.name} · p. 1` });
-      setResources((prev) => [
-        {
-          id: `res-${Date.now()}`,
-          name: file.name,
-          type: 'pdf',
-          anchor: 'p. 1',
-          cardId: note.id,
-          addedAt: Date.now(),
-        },
-        ...prev,
-      ]);
-    }
-    e.target.value = '';
-  };
-
-  // Open Draft Studio for a Board
-  const openDraftStudio = async (boardId?: string) => {
     const board = boards.find((b) => b.id === boardId) || boards[0];
     const scopedCards = board
       ? cards.filter(
           (c) =>
-            c.boardId === board.id ||
-            (c.x >= board.x - 40 &&
-              c.x <= board.x + board.width &&
-              c.y >= board.y - 40 &&
-              c.y <= board.y + board.height)
+            !c.inCaptureStream &&
+            (c.boardId === board.id ||
+              (c.x >= board.x - 40 &&
+                c.x <= board.x + board.width &&
+                c.y >= board.y - 40 &&
+                c.y <= board.y + board.height))
         )
-      : cards;
+      : cards.filter((c) => !c.inCaptureStream);
 
     setDraftBoardId(board?.id || '');
     setViewMode('draft');
@@ -634,73 +1390,113 @@ export function App() {
     }
   };
 
-  // Double-Click Empty Canvas -> Floating Ask Gemini Prompt (Find / Navigate / Generate)
+  // Double-Click Empty Canvas -> Spatial Synthesis Prompt
   const handleCanvasDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return;
+    const target = e.target as HTMLElement;
+    if (
+      target.closest('[data-weave-card="true"]') ||
+      target.closest('[data-weave-ui="true"]')
+    ) {
+      return;
+    }
     const rect = e.currentTarget.getBoundingClientRect();
     const worldX = (e.clientX - rect.left - pan.x) / zoom;
     const worldY = (e.clientY - rect.top - pan.y) / zoom;
     setCanvasPromptPos({
-      screenX: Math.min(window.innerWidth - 350, Math.max(20, e.clientX - 150)),
-      screenY: Math.min(window.innerHeight - 150, Math.max(70, e.clientY - 24)),
+      screenX: Math.min(window.innerWidth - 360, Math.max(20, e.clientX - 160)),
+      screenY: Math.min(window.innerHeight - 170, Math.max(70, e.clientY - 24)),
       worldX,
       worldY,
     });
     setCanvasPromptInput('');
   };
 
-  const handleCanvasPromptSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canvasPromptPos || !canvasPromptInput.trim()) return;
-    const q = canvasPromptInput.trim();
+  const runSpatialPromptAction = async (
+    mode: 'cluster' | 'contradictions' | 'questions' | 'custom',
+    customText?: string
+  ) => {
+    if (!canvasPromptPos) return;
+    const q = (customText ?? canvasPromptInput).trim();
 
-    // 1. Navigate to Board if title matches
-    const boardMatch = boards.find((b) =>
-      b.title.toLowerCase().includes(q.toLowerCase())
-    );
-    if (boardMatch) {
-      setPan({ x: -boardMatch.x + 140, y: -boardMatch.y + 110 });
-      setCanvasPromptPos(null);
-      return;
-    }
-
-    // 2. Find & jump to existing note if prefixed with "find "
-    if (q.toLowerCase().startsWith('find ')) {
-      const term = q.slice(5).trim().toLowerCase();
-      const cardMatch = cards.find(
-        (c) =>
-          c.title.toLowerCase().includes(term) ||
-          c.body.toLowerCase().includes(term)
+    if (mode === 'custom' && q) {
+      const boardMatch = boards.find((b) =>
+        b.title.toLowerCase().includes(q.toLowerCase())
       );
-      if (cardMatch) {
-        setPan({ x: -cardMatch.x + 260, y: -cardMatch.y + 180 });
-        setSelectedIds([cardMatch.id]);
+      if (boardMatch) {
+        animateViewportTo({ x: -boardMatch.x + 140, y: -boardMatch.y + 110 });
         setCanvasPromptPos(null);
         return;
       }
+      if (q.toLowerCase().startsWith('find ')) {
+        const term = q.slice(5).trim().toLowerCase();
+        const cardMatch = cards.find(
+          (c) =>
+            c.title.toLowerCase().includes(term) ||
+            c.body.toLowerCase().includes(term)
+        );
+        if (cardMatch) {
+          animateViewportTo({ x: -cardMatch.x + 260, y: -cardMatch.y + 180 });
+          setSelectedIds([cardMatch.id]);
+          setCanvasPromptPos(null);
+          return;
+        }
+      }
     }
 
-    // 3. Otherwise generate a new note at the double-clicked coordinates
+    const nearby = cards
+      .filter((c) => !c.hidden && !c.inCaptureStream)
+      .map((c) => ({
+        card: c,
+        dist: Math.hypot(
+          c.x + (c.width || 276) / 2 - canvasPromptPos.worldX,
+          c.y + (c.height || 200) / 2 - canvasPromptPos.worldY
+        ),
+      }))
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, 3)
+      .map((item) => item.card);
+
     setCanvasPromptBusy(true);
     try {
-      const { title, body, source } = await distillCapturedText(q);
-      const created = createNote({
-        x: canvasPromptPos.worldX,
-        y: canvasPromptPos.worldY,
-        title,
-        body,
-        tint: 'sky',
+      const res = await runSpatialTriangulation({
+        mode,
+        customPrompt: q || undefined,
+        nearbyCards: nearby.map((c) => ({ title: c.title, body: c.body })),
       });
-      updateCard(created.id, { aiGenerated: true, inferenceSource: source });
+      const created = createNote({
+        x: canvasPromptPos.worldX - 138,
+        y: canvasPromptPos.worldY - 60,
+        title: res.title,
+        body: res.body,
+        tint:
+          mode === 'contradictions'
+            ? 'pink'
+            : mode === 'questions'
+              ? 'lavender'
+              : 'sky',
+      });
+      updateCard(created.id, { aiGenerated: true, inferenceSource: res.source });
+
+      if (nearby.length >= 2) {
+        setEdges((prev) => [
+          ...prev,
+          ...nearby.slice(0, 2).map((nb, idx) => ({
+            id: `edge-${Date.now()}-${idx}`,
+            fromCardId: nb.id,
+            toCardId: created.id,
+          })),
+        ]);
+      }
       setCanvasPromptPos(null);
     } finally {
       setCanvasPromptBusy(false);
     }
   };
 
-  // Dragging cards on canvas
+  // Dragging cards with board containment & zero-overlap reflow
   const handleCardMouseDown = (e: React.MouseEvent, cardId: string) => {
     e.stopPropagation();
+    setSelectedBoardId(null);
 
     if (activeTool === 'connect') {
       if (!connectSourceId) {
@@ -739,14 +1535,26 @@ export function App() {
     const origY = target.y;
 
     const onMove = (ev: MouseEvent) => {
+      const nextX = origX + (ev.clientX - startX) / zoom;
+      const nextY = origY + (ev.clientY - startY) / zoom;
+      // Detect if card is inside a Spatial Board
+      const hostBoard = boards.find(
+        (b) =>
+          nextX + 120 >= b.x &&
+          nextX + 120 <= b.x + b.width &&
+          nextY + 80 >= b.y &&
+          nextY + 80 <= b.y + b.height
+      );
       updateCard(cardId, {
-        x: origX + (ev.clientX - startX) / zoom,
-        y: origY + (ev.clientY - startY) / zoom,
+        x: nextX,
+        y: nextY,
+        boardId: hostBoard?.id,
       });
     };
     const onUp = () => {
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
+      enforceSpatialLayout(cardId);
     };
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
@@ -757,12 +1565,16 @@ export function App() {
   // =========================================================================
   if (viewMode === 'sidepanel') {
     const selectedSpCard = cards.find((c) => c.id === spSelectedId);
+    const hasStagedContent =
+      Boolean(spText.trim()) ||
+      spStagedSnips.length > 0 ||
+      spStagedImages.length > 0;
+
     return (
       <div className="flex h-screen flex-col bg-[#f9fafb] text-gray-800 font-sans">
-        {/* Header: Original Weave Icon + Canvas Pill */}
         <header className="flex items-center justify-between border-b border-gray-200/80 bg-white px-4 py-3">
           <div className="flex items-center gap-2">
-            <WeaveLogo />
+            <WeaveLogo/>
             <span className="text-[17px] font-semibold tracking-tight text-gray-900">
               Weave
             </span>
@@ -778,94 +1590,156 @@ export function App() {
             className="flex items-center gap-1.5 rounded-full bg-gray-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-gray-800 transition"
           >
             <span>Canvas</span>
-            <span className="h-1.5 w-1.5 rounded-full bg-white" />
+            <ArrowUpRight className="w-3.5 h-3.5"/>
           </button>
         </header>
 
-        {/* 5 Capture Mode Pills: note · pen · voice · snap · upload */}
-        <div className="bg-white px-3.5 pt-3 pb-2 border-b border-gray-200/70">
+        <div className="bg-white px-3.5 pt-3 pb-3 border-b border-gray-200/70">
           <div className="flex items-center justify-between gap-1 mb-2.5">
-            {(
-              [
-                { id: 'note', label: 'note', icon: FileText },
-                { id: 'pen', label: 'pen', icon: Pencil },
-                { id: 'voice', label: 'voice', icon: Mic },
-                { id: 'snap', label: 'snap', icon: Crop },
-                { id: 'upload', label: 'upload', icon: Upload },
-              ] as const
-            ).map((item) => {
-              const Icon = item.icon;
-              const active = spMode === item.id;
-              return (
-                <button
-                  key={item.id}
-                  onClick={() => {
-                    setSpMode(item.id);
-                    if (item.id === 'voice') toggleSidePanelVoice();
-                    if (item.id === 'upload') uploadInputRef.current?.click();
-                  }}
-                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition ${
-                    active
-                      ? 'bg-sky-800 text-white'
-                      : 'text-gray-600 hover:bg-gray-100'
-                  }`}
-                >
-                  {item.id === 'voice' && spRecording ? (
-                    <Square className="w-3 h-3" />
-                  ) : (
-                    <Icon className="w-3.5 h-3.5" />
-                  )}
-                  <span>{item.id === 'voice' && spRecording ? 'stop' : item.label}</span>
-                </button>
-              );
-            })}
+            <button
+              onClick={() => {
+                setSpText('');
+                setSpStagedSnips([]);
+                setSpStagedImages([]);
+              }}
+              className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 transition"
+            >
+              <FileText className="w-3.5 h-3.5 text-gray-700"/>
+              <span>note</span>
+            </button>
+
+            <button
+              onClick={toggleWebpagePen}
+              className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
+                spPenListening
+                  ? 'bg-gray-900 text-white'
+                  : 'text-gray-700 hover:bg-gray-100'
+              }`}
+              title="Select any text on the open webpage to stage it here"
+            >
+              <Pencil className="w-3.5 h-3.5"/>
+              <span>{spPenListening ? 'pen active' : 'pen'}</span>
+            </button>
+
+            <button
+              onClick={triggerWebpageSnap}
+              className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 transition"
+              title="Drag-crop any region of the open browser tab"
+            >
+              <Crop className="w-3.5 h-3.5 text-gray-700"/>
+              <span>snap</span>
+            </button>
+
+            <button
+              onClick={() => uploadInputRef.current?.click()}
+              className="flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-gray-700 hover:bg-gray-100 transition"
+              title="Upload PDF or file to extract key points & figures"
+            >
+              <Upload className="w-3.5 h-3.5 text-gray-700"/>
+              <span>pdf / file</span>
+            </button>
           </div>
 
           <input
             ref={uploadInputRef}
             type="file"
             accept=".pdf,.txt,.md,image/*"
-            onChange={(e) => handleFileUpload(e, true)}
+            onChange={(e) => handlePdfOrUpload(e, true)}
             className="hidden"
           />
 
-          {/* Clean Composer Box */}
-          <div className="relative rounded-2xl border border-gray-200 bg-white p-3 focus-within:border-sky-700/60 transition">
-            <textarea
-              value={spText}
-              onChange={(e) => {
-                const v = e.target.value;
-                setSpText(v);
-                if (v.endsWith('/')) setSpSlashMenu('/');
-                else if (v.endsWith('>')) setSpSlashMenu('>');
-                else if (spSlashMenu) setSpSlashMenu(null);
-              }}
-              placeholder="/ to write   > for AI actions"
-              rows={4}
-              className="scrollbar-subtle w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-gray-800 placeholder:text-gray-400 focus:outline-none"
-            />
+          <div className="relative min-h-50 flex flex-col justify-between rounded-2xl border border-gray-200 bg-white p-3 focus-within:border-gray-500 transition">
+            <div className="space-y-2">
+              {spStagedSnips.length > 0 && (
+                <div className="space-y-1.5">
+                  {spStagedSnips.map((snip) => (
+                    <div
+                      key={snip.id}
+                      className="flex items-start justify-between gap-2 rounded-xl bg-[#faf6ee] border border-[#ebe2d1] px-2.5 py-1.5 text-xs text-gray-800"
+                    >
+                      <p className="line-clamp-2 leading-snug">{snip.text}</p>
+                      <button
+                        onClick={() =>
+                          setSpStagedSnips((prev) =>
+                            prev.filter((s) => s.id !== snip.id)
+                          )
+                        }
+                        className="text-gray-400 hover:text-gray-700 shrink-0"
+                      >
+                        <X className="w-3 h-3"/>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {spStagedImages.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {spStagedImages.map((img) => (
+                    <div
+                      key={img.id}
+                      className="relative overflow-hidden rounded-xl border border-gray-200 bg-gray-50"
+                    >
+                      <img
+                        src={img.dataUrl}
+                        alt={img.caption}
+                        className="h-16 w-24 object-cover"
+                      />
+                      <button
+                        onClick={() =>
+                          setSpStagedImages((prev) =>
+                            prev.filter((i) => i.id !== img.id)
+                          )
+                        }
+                        className="absolute top-1 right-1 rounded-full bg-gray-900/75 p-0.5 text-white"
+                      >
+                        <X className="w-2.5 h-2.5"/>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <textarea
+                value={spText}
+                onChange={(e) => setSpText(e.target.value)}
+                placeholder="/ to write   > for AI actions"
+                rows={4}
+                className="scrollbar-subtle w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-gray-800 placeholder:text-gray-400 focus:outline-none"
+              />
+            </div>
+
+            {spStatusLabel && (
+              <div className="text-[11px] text-gray-500 pt-1">{spStatusLabel}</div>
+            )}
           </div>
 
-          {/* Centered Rounded Add Pill */}
-          <div className="mt-2.5 flex justify-center">
+          <div className="mt-2.5 flex items-center justify-center gap-2">
             <button
-              onClick={handleSidePanelAdd}
-              disabled={spBusy || !spText.trim()}
-              className="flex items-center gap-1.5 rounded-full bg-gray-900 px-5 py-1.5 text-xs font-medium text-white disabled:opacity-40 hover:bg-gray-800 transition"
+              onClick={() => commitSidePanelComposer(false)}
+              disabled={spBusy || !hasStagedContent}
+              className="rounded-full border border-gray-300 bg-white px-4 py-1.5 text-xs font-medium text-gray-800 disabled:opacity-40 hover:bg-gray-50 transition"
             >
-              <span>{spBusy ? 'Adding' : 'Add'}</span>
-              <span className="h-1.5 w-1.5 rounded-full bg-white" />
+              Save
+            </button>
+            <button
+              onClick={() => commitSidePanelComposer(true)}
+              disabled={spBusy || !hasStagedContent}
+              className="rounded-full bg-gray-900 px-4 py-1.5 text-xs font-medium text-white disabled:opacity-40 hover:bg-gray-800 transition"
+            >
+              {spBusy ? 'Preparing...' : 'Send to Gemini'}
             </button>
           </div>
         </div>
 
-        {/* Selected Note Options Bar + Live Captured Cards */}
         <div className="scrollbar-subtle flex-1 overflow-y-auto px-3.5 py-3 space-y-2.5">
           {selectedSpCard && (
-            <div className="flex items-center justify-between rounded-full bg-gray-900 px-3 py-1.5 text-[11px] text-white">
-              <span className="truncate max-w-28">{selectedSpCard.title || 'Note'}</span>
+            <div className="flex items-center justify-between rounded-full bg-gray-900 px-3.5 py-1.5 text-[11px] text-white">
+              <span className="truncate max-w-36">
+                {selectedSpCard.title || 'Note'}
+              </span>
               <div className="flex items-center gap-1.5">
-                {PASTEL_SWATCHES.slice(0, 4).map((sw) => (
+                {PASTEL_SWATCHES.slice(0, 5).map((sw) => (
                   <button
                     key={sw.id}
                     onClick={() => updateCard(selectedSpCard.id, { tint: sw.id })}
@@ -873,21 +1747,14 @@ export function App() {
                   />
                 ))}
                 <button
-                  onClick={() =>
-                    updateCard(selectedSpCard.id, { inLibraryOnly: false })
-                  }
-                  className="rounded-full bg-white/15 px-2 py-0.5 text-[10px] hover:bg-white/25"
-                >
-                  Send to Board
-                </button>
-                <button
                   onClick={() => {
                     deleteCard(selectedSpCard.id);
                     setSpSelectedId(null);
                   }}
-                  className="text-gray-300 hover:text-white"
+                  className="ml-1 text-gray-300 hover:text-white"
+                  title="Delete note"
                 >
-                  <Trash2 className="w-3 h-3" />
+                  <Trash2 className="w-3.5 h-3.5"/>
                 </button>
               </div>
             </div>
@@ -897,7 +1764,7 @@ export function App() {
             card.isSkeleton ? (
               <div
                 key={card.id}
-                className="rounded-2xl border border-gray-200 bg-white p-4 animate-pulse space-y-2"
+                className="min-h-50 rounded-2xl border border-gray-200 bg-white p-4 animate-pulse space-y-2.5"
               >
                 <div className="h-4 w-1/2 rounded-full bg-gray-200" />
                 <div className="h-3 w-full rounded-full bg-gray-100" />
@@ -907,25 +1774,32 @@ export function App() {
               <div
                 key={card.id}
                 onClick={() => setSpSelectedId(card.id)}
-                className={`rounded-2xl border p-3.5 transition cursor-pointer ${
+                className={`min-h-50 rounded-2xl border p-4 transition cursor-pointer ${
                   PASTEL_BG[card.tint || 'default']
                 } ${
                   spSelectedId === card.id
-                    ? 'ring-1 ring-sky-700'
+                    ? 'ring-1 ring-gray-800'
                     : 'hover:border-gray-300'
                 }`}
               >
+                {card.imageUrl && (
+                  <img
+                    src={card.imageUrl}
+                    alt={card.title}
+                    className="mb-2.5 max-h-36 w-full rounded-xl object-contain bg-white border border-gray-100"
+                  />
+                )}
                 <input
                   type="text"
                   value={card.title}
                   onChange={(e) => updateCard(card.id, { title: e.target.value })}
                   placeholder="Untitled"
-                  className="w-full bg-transparent text-sm font-semibold text-gray-900 focus:outline-none mb-1"
+                  className="w-full bg-transparent text-sm font-semibold text-gray-900 focus:outline-none mb-1.5"
                 />
                 <textarea
                   value={card.body}
                   onChange={(e) => updateCard(card.id, { body: e.target.value })}
-                  rows={3}
+                  rows={4}
                   className="scrollbar-subtle w-full resize-none bg-transparent text-xs leading-relaxed text-gray-700 focus:outline-none"
                 />
               </div>
@@ -933,13 +1807,12 @@ export function App() {
           )}
         </div>
 
-        {/* Bottom Rounded "Ask Gemini" Pill */}
         <form
           onSubmit={handleSidePanelAskGemini}
           className="border-t border-gray-200/80 bg-white p-3"
         >
-          <div className="flex items-center gap-2 rounded-full border border-gray-200 bg-gray-50 px-3.5 py-2 focus-within:border-sky-700 focus-within:bg-white transition">
-            <Sparkles className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+          <div className="flex items-center gap-2 rounded-full border border-gray-200 bg-gray-50 px-3.5 py-2 focus-within:border-gray-700 focus-within:bg-white transition">
+            <Sparkles className="w-3.5 h-3.5 text-gray-700 shrink-0"/>
             <input
               type="text"
               value={spGeminiInput}
@@ -950,9 +1823,9 @@ export function App() {
             <button
               type="submit"
               disabled={spBusy || !spGeminiInput.trim()}
-              className="rounded-full p-1 text-gray-600 hover:bg-gray-200/70 disabled:opacity-35"
+              className="rounded-full bg-gray-900 p-1.5 text-white disabled:opacity-35 hover:bg-gray-800"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <ArrowUp className="w-3 h-3"/>
             </button>
           </div>
         </form>
@@ -961,10 +1834,12 @@ export function App() {
   }
 
   // =========================================================================
-  // 3. DRAFT STUDIO (Full-Page Cited Markdown Editor)
+  // 3. DRAFT STUDIO (Bi-Directional Citation Highlighting)
   // =========================================================================
   if (viewMode === 'draft') {
     const activeBoard = boards.find((b) => b.id === draftBoardId) || boards[0];
+    const paragraphs = draftMarkdown.split(/\n\n+/);
+
     return (
       <div className="flex h-screen bg-[#f9fafb] text-gray-800 font-sans">
         <div className="flex-1 flex flex-col">
@@ -974,7 +1849,7 @@ export function App() {
                 onClick={() => setViewMode('canvas')}
                 className="flex items-center gap-1.5 rounded-full border border-gray-200 px-3.5 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50"
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
+                <ArrowLeft className="w-3.5 h-3.5"/>
                 <span>Canvas</span>
               </button>
               <span className="text-sm font-semibold text-gray-900">
@@ -993,13 +1868,13 @@ export function App() {
               }}
               className="flex items-center gap-1.5 rounded-full bg-gray-900 px-4 py-1.5 text-xs font-medium text-white hover:bg-gray-800"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-3.5 h-3.5"/>
               <span>Export .md</span>
             </button>
           </header>
 
           <div className="scrollbar-subtle flex-1 overflow-y-auto px-10 py-8">
-            <div className="mx-auto max-w-2xl">
+            <div className="mx-auto max-w-2xl space-y-5">
               {draftBusy ? (
                 <div className="space-y-3 animate-pulse">
                   <div className="h-6 w-1/2 rounded-full bg-gray-200" />
@@ -1008,28 +1883,44 @@ export function App() {
                 </div>
               ) : (
                 <>
-                  {draftCitations.length > 0 && (
-                    <div className="mb-4 flex flex-wrap gap-1.5">
-                      {draftCitations.map((cit) => (
+                  {highlightedSourceId && (
+                    <div className="rounded-2xl border border-gray-200 bg-white p-5 space-y-2.5 text-[14.5px] leading-relaxed">
+                      <div className="flex items-center justify-between text-[11px] text-gray-400">
+                        <span>Citation Trace Highlight</span>
                         <button
-                          key={cit.index}
-                          onClick={() => setHighlightedSourceId(cit.cardId)}
-                          className={`rounded-full border px-2.5 py-0.5 text-xs transition ${
-                            highlightedSourceId === cit.cardId
-                              ? 'border-sky-800 bg-sky-800 text-white'
-                              : 'border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
-                          }`}
+                          onClick={() => setHighlightedSourceId(null)}
+                          className="text-gray-600 hover:text-gray-900"
                         >
-                          [{cit.index}] {cit.label}
+                          Clear
                         </button>
-                      ))}
+                      </div>
+                      {paragraphs.map((para, idx) => {
+                        const activeCit = draftCitations.find(
+                          (c) => c.cardId === highlightedSourceId
+                        );
+                        const isMatch =
+                          activeCit && para.includes(`[${activeCit.index}]`);
+                        return (
+                          <p
+                            key={idx}
+                            className={`rounded-xl px-2.5 py-1.5 transition ${
+                              isMatch
+                                ? 'bg-[#faf6ee] ring-1 ring-gray-300 text-gray-900'
+                                : 'text-gray-600'
+                            }`}
+                          >
+                            {para}
+                          </p>
+                        );
+                      })}
                     </div>
                   )}
+
                   <textarea
                     value={draftMarkdown}
                     onChange={(e) => setDraftMarkdown(e.target.value)}
-                    placeholder="Start writing or synthesize from a Spatial Board..."
-                    className="scrollbar-subtle w-full `min-h-130 resize-none bg-transparent text-[15px] leading-relaxed text-gray-800 focus:outline-none"
+                    placeholder="Write or refine your synthesized brief..."
+                    className="scrollbar-subtle w-full min-h-130 resize-none bg-transparent text-[15px] leading-relaxed text-gray-800 focus:outline-none"
                   />
                 </>
               )}
@@ -1037,26 +1928,55 @@ export function App() {
           </div>
         </div>
 
-        <aside className="scrollbar-subtle w-76 border-l border-gray-200 bg-white p-4 overflow-y-auto space-y-2.5">
+        <aside className="scrollbar-subtle w-80 border-l border-gray-200 bg-white p-4 overflow-y-auto space-y-2.5">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-400">
-            Source Notes
+            Citations & Source Notes
           </div>
-          {cards.map((c) => (
-            <div
-              key={c.id}
-              onClick={() => setHighlightedSourceId(c.id)}
-              className={`rounded-2xl border p-3 text-xs cursor-pointer transition ${
-                highlightedSourceId === c.id
-                  ? 'border-sky-700 bg-sky-50/40'
-                  : 'border-gray-200 bg-white hover:border-gray-300'
-              }`}
-            >
-              <div className="font-semibold text-gray-900 mb-1">
-                {c.title || 'Untitled'}
+          {(draftCitations.length > 0
+            ? draftCitations.map((cit) => ({
+                cit,
+                card: cards.find((c) => c.id === cit.cardId),
+              }))
+            : cards.map((card, i) => ({
+                cit: { index: i + 1, cardId: card.id, label: card.title },
+                card,
+              }))
+          ).map(({ cit, card }) => {
+            if (!card) return null;
+            const active = highlightedSourceId === card.id;
+            return (
+              <div
+                key={card.id}
+                onClick={() =>
+                  setHighlightedSourceId((prev) =>
+                    prev === card.id ? null : card.id
+                  )
+                }
+                className={`rounded-2xl border p-3.5 text-xs cursor-pointer transition ${
+                  active
+                    ? 'border-gray-900 bg-[#faf6ee] shadow-xs'
+                    : 'border-gray-200 bg-white hover:border-gray-300'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-semibold text-gray-900 mb-1">
+                  <span className="rounded-full bg-gray-900 px-1.5 py-0.5 text-[10px] text-white">
+                    [{cit.index}]
+                  </span>
+                  <span className="truncate">{card.title || 'Untitled'}</span>
+                </div>
+                {card.imageUrl && (
+                  <img
+                    src={card.imageUrl}
+                    alt={card.title}
+                    className="my-1.5 max-h-24 w-full rounded-lg object-contain bg-gray-50"
+                  />
+                )}
+                <p className="text-gray-600 line-clamp-3 leading-relaxed">
+                  {card.body}
+                </p>
               </div>
-              <p className="text-gray-600 line-clamp-3">{c.body}</p>
-            </div>
-          ))}
+            );
+          })}
         </aside>
       </div>
     );
@@ -1065,20 +1985,14 @@ export function App() {
   // =========================================================================
   // 2. MAIN SPATIAL THINKING CANVAS
   // =========================================================================
-  const visibleCards = cards.filter((c) => {
-    if (c.hidden || c.inLibraryOnly) return false;
-    if (topTab === 'ai-notes') return Boolean(c.aiGenerated);
-    if (topTab === 'pinned') return Boolean(c.pinned);
-    if (topTab === 'saved') return Boolean(c.saved);
-    if (topTab === 'tags') return Boolean(c.tags && c.tags.length > 0);
-    return true;
-  });
+  const visibleCards = cards.filter((c) => !c.hidden && !c.inCaptureStream);
+  const capturedCards = cards.filter((c) => c.inCaptureStream);
 
-  const libraryCards = cards.filter((c) => {
-    if (libraryFilter === 'captured' && !c.inLibraryOnly) return false;
-    if (libraryFilter === 'saved' && !c.saved) return false;
-    if (!librarySearch.trim()) return true;
-    const q = librarySearch.toLowerCase();
+  const sidePanelCards = (
+    rightPanel === 'captures' ? capturedCards : cards
+  ).filter((c) => {
+    if (!panelSearch.trim()) return true;
+    const q = panelSearch.toLowerCase();
     return (
       c.title.toLowerCase().includes(q) || c.body.toLowerCase().includes(q)
     );
@@ -1086,156 +2000,175 @@ export function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#f9fafb] text-gray-800 font-sans select-none">
-      {/* Top Bar: Logo | Center Filter Pills | Right Utilities (resources, search, Library) */}
+      {/* Clean Top Bar: Weave Logo (Left) + Separate Pills for Resources, Search, Chrome Captures, Library (Right) */}
       {!focusMode && (
-        <header className="absolute top-3.5 left-4 right-4 z-30 flex items-center justify-between pointer-events-none">
-          {/* Left: Weave Logo */}
+        <header
+          data-weave-ui="true"
+          className="fixed top-3.5 left-4 right-4 z-30 flex items-center justify-between pointer-events-none"
+        >
           <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-gray-200/90 bg-white/95 px-3.5 py-1.5 shadow-xs backdrop-blur-xs">
-            <WeaveLogo />
+            <WeaveLogo/>
             <span className="text-sm font-semibold tracking-tight text-gray-900">
               Weave
             </span>
           </div>
 
-          {/* Center: docs · boards · AI Notes · pinned · tags · filters · saved · AI chats */}
-          <nav className="pointer-events-auto flex items-center gap-0.5 rounded-full border border-gray-200/90 bg-white/95 px-2 py-1 shadow-xs backdrop-blur-xs text-xs">
-            <button
-              onClick={() => openDraftStudio()}
-              className="rounded-full px-3 py-1 text-gray-600 hover:bg-gray-100 hover:text-gray-900 transition"
-            >
-              Draft Studio
-            </button>
-            <button
-              onClick={() => {
-                setBoardsDrawerOpen((v) => !v);
-                setLibraryOpen(false);
-              }}
-              className={`rounded-full px-3 py-1 transition ${
-                boardsDrawerOpen
-                  ? 'bg-sky-800 text-white'
-                  : 'text-gray-600 hover:bg-gray-100'
-              }`}
-            >
-              boards
-            </button>
-            {(
-              [
-                { id: 'all', label: 'all' },
-                { id: 'ai-notes', label: 'AI Notes' },
-                { id: 'pinned', label: 'pinned' },
-                { id: 'tags', label: 'tags' },
-                { id: 'saved', label: 'saved' },
-                { id: 'ai-chats', label: 'AI chats' },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                onClick={() => {
-                  setTopTab(tab.id);
-                  if (tab.id === 'ai-chats') {
-                    const firstBoard = boards[0];
-                    setActiveChatScope({
-                      id: firstBoard?.id || 'global-scope',
-                      title: firstBoard?.title || 'Workspace Context',
-                    });
-                  }
-                }}
-                className={`rounded-full px-3 py-1 transition ${
-                  topTab === tab.id
-                    ? 'bg-sky-800 text-white font-medium'
-                    : 'text-gray-600 hover:bg-gray-100'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </nav>
-
-          {/* Right: resources · search · Library */}
-          <div className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-gray-200/90 bg-white/95 px-2 py-1 shadow-xs backdrop-blur-xs text-xs">
+          <div className="pointer-events-auto flex items-center gap-2 text-xs">
             <button
               onClick={() => setResourcesOpen((v) => !v)}
-              className="flex items-center gap-1 rounded-full px-2.5 py-1 text-gray-700 hover:bg-gray-100"
+              className="flex items-center gap-1.5 rounded-full border border-gray-200/90 bg-white/95 px-3.5 py-1.5 text-gray-700 shadow-xs hover:bg-gray-50"
             >
-              <FolderOpen className="w-3.5 h-3.5 text-gray-700" />
-              <span>resources</span>
+              <FolderOpen className="w-3.5 h-3.5 text-gray-700"/>
+              <span>Resources</span>
             </button>
+
             <button
               onClick={() => setSearchOpen(true)}
-              className="flex items-center gap-1 rounded-full px-2.5 py-1 text-gray-700 hover:bg-gray-100"
+              className="flex items-center gap-1.5 rounded-full border border-gray-200/90 bg-white/95 px-3.5 py-1.5 text-gray-700 shadow-xs hover:bg-gray-50"
             >
-              <Search className="w-3.5 h-3.5 text-gray-700" />
-              <span>search</span>
+              <Search className="w-3.5 h-3.5 text-gray-700"/>
+              <span>Search</span>
             </button>
+
             <button
-              onClick={() => {
-                setLibraryOpen((v) => !v);
-                setBoardsDrawerOpen(false);
-              }}
-              className={`rounded-full px-3 py-1 font-medium transition ${
-                libraryOpen
-                  ? 'bg-sky-800 text-white'
-                  : 'bg-gray-100 text-gray-800 hover:bg-gray-200/80'
+              onClick={() =>
+                setRightPanel((p) => (p === 'captures' ? 'none' : 'captures'))
+              }
+              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 font-medium shadow-xs transition ${
+                rightPanel === 'captures'
+                  ? 'border-gray-900 bg-gray-900 text-white'
+                  : 'border-gray-200/90 bg-white/95 text-gray-800 hover:bg-gray-50'
               }`}
             >
-              Library
+              <span>Chrome Captures</span>
+              {capturedCards.length > 0 && (
+                <span className="rounded-full bg-gray-200 px-1.5 py-0.2 text-[10px] text-gray-800">
+                  {capturedCards.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() =>
+                setRightPanel((p) => (p === 'library' ? 'none' : 'library'))
+              }
+              className={`flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 font-medium shadow-xs transition ${
+                rightPanel === 'library'
+                  ? 'border-gray-900 bg-gray-900 text-white'
+                  : 'border-gray-200/90 bg-white/95 text-gray-800 hover:bg-gray-50'
+              }`}
+            >
+              <span>Library</span>
             </button>
           </div>
         </header>
       )}
 
-      {/* Left Vertical Creation Rail (Rounded Pills, Dark Gray Icons) */}
+      {/* Multi-Select Toolbar (Distinct from Single Note & Board Toolbars) */}
+      {selectedIds.length > 1 && (
+        <div
+          data-weave-ui="true"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-900 px-3.5 py-1.5 text-xs text-white shadow-lg"
+        >
+          <span className="px-1.5 font-medium">{selectedIds.length} notes</span>
+          <div className="h-3.5 w-px bg-gray-700" />
+          <button
+            onClick={groupSelectedIntoBoard}
+            className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1 hover:bg-white/20"
+          >
+            <Layers className="w-3.5 h-3.5"/>
+            <span>Group into Board</span>
+          </button>
+          <button
+            onClick={() => generateFromSelectedNotes('diagram')}
+            className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1 hover:bg-white/20"
+          >
+            <GitBranch className="w-3.5 h-3.5"/>
+            <span>Diagram</span>
+          </button>
+          <button
+            onClick={() => generateFromSelectedNotes('image')}
+            className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1 hover:bg-white/20"
+          >
+            <ImagePlus className="w-3.5 h-3.5"/>
+            <span>Visual</span>
+          </button>
+          <button
+            onClick={connectAllSelected}
+            className="flex items-center gap-1 rounded-full bg-white/10 px-3 py-1 hover:bg-white/20"
+          >
+            <Spline className="w-3.5 h-3.5"/>
+            <span>Connect</span>
+          </button>
+          <button
+            onClick={() => {
+              selectedIds.forEach((id) => deleteCard(id));
+              setSelectedIds([]);
+            }}
+            className="rounded-full p-1 text-gray-300 hover:bg-white/20 hover:text-white"
+            title="Delete selected"
+          >
+            <Trash2 className="w-3.5 h-3.5"/>
+          </button>
+        </div>
+      )}
+
+      {/* Left Vertical Creation Rail (Icons Only with Hover Tooltips) */}
       {!focusMode && (
-        <aside className="absolute left-4 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-1 rounded-full border border-gray-200/90 bg-white/95 p-1.5 shadow-sm backdrop-blur-xs text-xs">
+        <aside
+          data-weave-ui="true"
+          className="fixed left-4 top-1/2 -translate-y-1/2 z-30 flex flex-col gap-1.5 rounded-full border border-gray-200/90 bg-white/95 p-1.5 shadow-sm backdrop-blur-xs"
+        >
           <button
             onClick={() => createNote({})}
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
+            className="rounded-full p-2 text-gray-700 hover:bg-gray-100"
             title="New Note"
           >
-            <FileText className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">note</span>
+            <FileText className="w-4 h-4"/>
           </button>
 
           <button
             onClick={() => imageInputRef.current?.click()}
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
+            className="rounded-full p-2 text-gray-700 hover:bg-gray-100"
             title="Add Image"
           >
-            <ImageIcon className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">image</span>
+            <ImageIcon className="w-4 h-4"/>
           </button>
 
           <button
             onClick={() =>
               setActiveTool((t) => (t === 'draw' ? 'select' : 'draw'))
             }
-            className={`flex items-center gap-2 rounded-full px-2.5 py-1.5 transition ${
+            className={`rounded-full p-2 transition ${
               activeTool === 'draw'
-                ? 'bg-sky-800 text-white'
+                ? 'bg-gray-900 text-white'
                 : 'text-gray-700 hover:bg-gray-100'
             }`}
             title="Freehand Draw"
           >
-            <Pencil className="w-3.5 h-3.5" />
-            <span className="text-[11px]">draw</span>
+            <Pencil className="w-4 h-4"/>
           </button>
 
           <button
-            onClick={() => createNote({ tint: 'cream', kind: 'highlight' })}
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
-            title="Highlight Note"
+            onClick={() =>
+              setActiveTool((t) => (t === 'highlight' ? 'select' : 'highlight'))
+            }
+            className={`rounded-full p-2 transition ${
+              activeTool === 'highlight'
+                ? 'bg-gray-900 text-white'
+                : 'text-gray-700 hover:bg-gray-100'
+            }`}
+            title="Highlight Area"
           >
-            <Highlighter className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">highlight</span>
+            <Highlighter className="w-4 h-4"/>
           </button>
 
           <button
             onClick={() => createNote({ tint: 'pink', kind: 'annotate' })}
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
-            title="Quick Annotation"
+            className="rounded-full p-2 text-gray-700 hover:bg-gray-100"
+            title="Sticky Annotation"
           >
-            <StickyNote className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">annotate</span>
+            <StickyNote className="w-4 h-4"/>
           </button>
 
           <button
@@ -1247,64 +2180,100 @@ export function App() {
                 kind: 'citation',
               })
             }
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
+            className="rounded-full p-2 text-gray-700 hover:bg-gray-100"
             title="Citation Card"
           >
-            <Quote className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">citation</span>
+            <Quote className="w-4 h-4"/>
           </button>
 
           <button
-            onClick={toggleSidePanelVoice}
-            className="flex items-center gap-2 rounded-full px-2.5 py-1.5 text-gray-700 hover:bg-gray-100"
-            title="Voice Note"
+            onClick={() => {
+              const created = createNote({
+                title: 'Interactive Matrix',
+                body: '',
+                kind: 'interactive',
+              });
+              generateInteractiveContainer('Comparison matrix').then((res) =>
+                updateCard(created.id, { interactiveData: res.widget })
+              );
+            }}
+            className="rounded-full p-2 text-gray-700 hover:bg-gray-100"
+            title="Interactive Container"
           >
-            <Mic className="w-3.5 h-3.5 text-gray-700" />
-            <span className="text-[11px]">voice</span>
+            <Table2 className="w-4 h-4"/>
           </button>
 
           <input
             ref={imageInputRef}
             type="file"
             accept="image/*"
-            onChange={(e) => handleFileUpload(e, false)}
+            onChange={(e) => handlePdfOrUpload(e, false)}
             className="hidden"
           />
         </aside>
       )}
 
-      {/* Infinite Spatial Canvas Surface (Supports Drag-and-Drop from Library + Double-Click Gemini Prompt) */}
+      {/* Hybrid Interactive Canvas Surface (Trackpad Pinch/Wheel Zoom + Drag-and-Drop + Collision-Free Layout) */}
       <div
+        onWheel={handleCanvasWheel}
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
           const droppedCardId = e.dataTransfer.getData('text/card-id');
           if (!droppedCardId) return;
           const rect = e.currentTarget.getBoundingClientRect();
-          updateCard(droppedCardId, {
-            inLibraryOnly: false,
-            x: (e.clientX - rect.left - pan.x) / zoom - 120,
-            y: (e.clientY - rect.top - pan.y) / zoom - 60,
-          });
+          const dropX = (e.clientX - rect.left - pan.x) / zoom - 138;
+          const dropY = (e.clientY - rect.top - pan.y) / zoom - 60;
+          const hostBoard = boards.find(
+            (b) =>
+              dropX + 120 >= b.x &&
+              dropX + 120 <= b.x + b.width &&
+              dropY + 80 >= b.y &&
+              dropY + 80 <= b.y + b.height
+          );
+          setIsSmoothMotion(true);
+          const resolved = resolveSpatialLayout(
+            cards.map((c) =>
+              c.id === droppedCardId
+                ? {
+                    ...c,
+                    inCaptureStream: false,
+                    x: dropX,
+                    y: dropY,
+                    boardId: hostBoard?.id,
+                  }
+                : c
+            ),
+            boards,
+            droppedCardId
+          );
+          setCards(resolved.cards);
+          setBoards(resolved.boards);
+          setTimeout(() => setIsSmoothMotion(false), 260);
         }}
         onMouseDown={(e) => {
-          if (e.target !== e.currentTarget) return;
+          const target = e.target as HTMLElement;
+          if (
+            target.closest('[data-weave-card="true"]') ||
+            target.closest('[data-weave-board="true"]') ||
+            target.closest('[data-weave-ui="true"]')
+          ) {
+            return;
+          }
+
           setSelectedIds([]);
+          setSelectedBoardId(null);
           setCanvasPromptPos(null);
+          const rect = e.currentTarget.getBoundingClientRect();
+          const startWorldX = (e.clientX - rect.left - pan.x) / zoom;
+          const startWorldY = (e.clientY - rect.top - pan.y) / zoom;
 
           if (activeTool === 'draw') {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const startPt = {
-              x: (e.clientX - rect.left - pan.x) / zoom,
-              y: (e.clientY - rect.top - pan.y) / zoom,
-            };
             const stroke: DrawStroke = {
               id: `stroke-${Date.now()}`,
-              points: [startPt],
+              points: [{ x: startWorldX, y: startWorldY }],
             };
-            activeStrokeRef.current = stroke;
             setStrokes((prev) => [...prev, stroke]);
-
             const onMove = (ev: MouseEvent) => {
               const pt = {
                 x: (ev.clientX - rect.left - pan.x) / zoom,
@@ -1317,7 +2286,6 @@ export function App() {
               );
             };
             const onUp = () => {
-              activeStrokeRef.current = null;
               window.removeEventListener('mousemove', onMove);
               window.removeEventListener('mouseup', onUp);
             };
@@ -1326,10 +2294,77 @@ export function App() {
             return;
           }
 
-          const startX = e.clientX - pan.x;
-          const startY = e.clientY - pan.y;
+          if (activeTool === 'highlight') {
+            const hzId = `hz-${Date.now()}`;
+            setHighlights((prev) => [
+              ...prev,
+              { id: hzId, x: startWorldX, y: startWorldY, width: 10, height: 10 },
+            ]);
+            const onMove = (ev: MouseEvent) => {
+              const wx = (ev.clientX - rect.left - pan.x) / zoom;
+              const wy = (ev.clientY - rect.top - pan.y) / zoom;
+              setHighlights((prev) =>
+                prev.map((h) =>
+                  h.id === hzId
+                    ? {
+                        ...h,
+                        x: Math.min(startWorldX, wx),
+                        y: Math.min(startWorldY, wy),
+                        width: Math.abs(wx - startWorldX),
+                        height: Math.abs(wy - startWorldY),
+                      }
+                    : h
+                )
+              );
+            };
+            const onUp = () => {
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', onUp);
+              setActiveTool('select');
+            };
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', onUp);
+            return;
+          }
+
+          if (activeTool === 'lasso') {
+            setLassoBox({ x: startWorldX, y: startWorldY, w: 0, h: 0 });
+            const onMove = (ev: MouseEvent) => {
+              const wx = (ev.clientX - rect.left - pan.x) / zoom;
+              const wy = (ev.clientY - rect.top - pan.y) / zoom;
+              const box = {
+                x: Math.min(startWorldX, wx),
+                y: Math.min(startWorldY, wy),
+                w: Math.abs(wx - startWorldX),
+                h: Math.abs(wy - startWorldY),
+              };
+              setLassoBox(box);
+              const hitIds = visibleCards
+                .filter(
+                  (c) =>
+                    c.x + (c.width || 276) >= box.x &&
+                    c.x <= box.x + box.w &&
+                    c.y + (c.height || 200) >= box.y &&
+                    c.y <= box.y + box.h
+                )
+                .map((c) => c.id);
+              setSelectedIds(hitIds);
+            };
+            const onUp = () => {
+              setLassoBox(null);
+              setActiveTool('select');
+              window.removeEventListener('mousemove', onMove);
+              window.removeEventListener('mouseup', onUp);
+            };
+            window.addEventListener('mousemove', onMove);
+            window.addEventListener('mouseup', onUp);
+            return;
+          }
+
+          const startPanX = e.clientX - pan.x;
+          const startPanY = e.clientY - pan.y;
           const onMove = (ev: MouseEvent) => {
-            setPan({ x: ev.clientX - startX, y: ev.clientY - startY });
+            setPan({ x: ev.clientX - startPanX, y: ev.clientY - startPanY });
           };
           const onUp = () => {
             window.removeEventListener('mousemove', onMove);
@@ -1339,83 +2374,94 @@ export function App() {
           window.addEventListener('mouseup', onUp);
         }}
         onDoubleClick={handleCanvasDoubleClick}
-        style={{
-          backgroundImage:
-            'radial-gradient(circle, rgba(107,114,128,0.16) 1px, transparent 1px)',
-          backgroundSize: '24px 24px',
-        }}
-        className="h-full w-full cursor-grab active:cursor-grabbing"
+        className={`relative h-full w-full ${
+          activeTool === 'draw' ||
+          activeTool === 'highlight' ||
+          activeTool === 'lasso' ||
+          activeTool === 'connect'
+            ? 'cursor-crosshair'
+            : activeTool === 'pan'
+              ? 'cursor-grab active:cursor-grabbing'
+              : 'cursor-default'
+        }`}
       >
+        <canvas
+          ref={htmlCanvasRef}
+          className="pointer-events-none absolute inset-0 block"
+        />
+
         <div
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: '0 0',
+            transition: isSmoothMotion ? 'transform 280ms cubic-bezier(0.22, 1, 0.36, 1)' : 'none',
           }}
-          className="relative h-full w-full"
+          className="pointer-events-none relative h-full w-full"
         >
-          {/* Spatial Boards with Hover/Selection Bar (5 Primary Actions + "..." More) */}
+          {/* Spatial Boards with Distinct Board Selection & Hover Toolbar */}
           {boards.map((board) => {
-            const isBoardHovered = hoveredBoardId === board.id;
+            const isBoardActive =
+              hoveredBoardId === board.id || selectedBoardId === board.id;
             return (
               <div
                 key={board.id}
+                data-weave-board="true"
                 onMouseEnter={() => setHoveredBoardId(board.id)}
                 onMouseLeave={() => {
                   setHoveredBoardId(null);
                   setBoardMoreId(null);
+                }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setSelectedBoardId(board.id);
+                  setSelectedIds([]);
                 }}
                 style={{
                   left: board.x,
                   top: board.y,
                   width: board.width,
                   height: board.height,
+                  transition: isSmoothMotion ? 'all 260ms ease' : 'none',
                 }}
-                className={`absolute rounded-2xl border border-gray-200/90 p-4 transition ${
+                className={`pointer-events-auto absolute rounded-2xl border p-4 ${
                   PASTEL_BG[board.tint || 'default']
-                } bg-opacity-55`}
+                } bg-opacity-55 ${
+                  selectedBoardId === board.id
+                    ? 'border-gray-800/60 ring-1 ring-gray-800/30'
+                    : 'border-gray-200/90'
+                }`}
               >
-                {/* Board Hover Pill Bar */}
-                {isBoardHovered && (
-                  <div className="absolute -top-10 left-0 z-30 flex items-center gap-0.5 rounded-full border border-gray-200 bg-white/95 px-2 py-1 shadow-md text-[11px] text-gray-700">
+                {isBoardActive && (
+                  <div
+                    data-weave-ui="true"
+                    className="absolute -top-10 left-0 z-30 flex items-center gap-0.5 rounded-full border border-gray-200 bg-white/95 px-2 py-1 shadow-md text-[11px] text-gray-700"
+                  >
                     <button
                       onClick={() =>
                         setActiveChatScope({ id: board.id, title: board.title })
                       }
-                      className="flex items-center gap-1 rounded-full px-2.5 py-1 font-medium text-sky-800 hover:bg-sky-50"
+                      className="flex items-center gap-1 rounded-full px-2.5 py-1 font-medium text-gray-800 hover:bg-gray-100"
                     >
-                      <Sparkles className="w-3.5 h-3.5 text-sky-700" />
+                      <Wand2 className="w-3.5 h-3.5 text-gray-700"/>
                       <span>Ask Gemini</span>
+                    </button>
+                    <button
+                      onClick={() => createDraftCardInBoard(board)}
+                      className="rounded-full px-2.5 py-1 hover:bg-gray-100 font-medium"
+                    >
+                      Create Draft
                     </button>
                     <button
                       onClick={() => openDraftStudio(board.id)}
                       className="rounded-full px-2.5 py-1 hover:bg-gray-100"
                     >
-                      Open Board
+                      Open Studio
                     </button>
                     <button
-                      onClick={() => setLibraryOpen(true)}
+                      onClick={() => setRightPanel('captures')}
                       className="rounded-full px-2.5 py-1 hover:bg-gray-100"
                     >
                       Add Notes
-                    </button>
-                    <button
-                      onClick={() => {
-                        setCards((prev) =>
-                          prev.map((c) =>
-                            selectedIds.includes(c.id)
-                              ? {
-                                  ...c,
-                                  boardId: board.id,
-                                  x: board.x + 24,
-                                  y: board.y + 56,
-                                }
-                              : c
-                          )
-                        );
-                      }}
-                      className="rounded-full px-2.5 py-1 hover:bg-gray-100"
-                    >
-                      Add Selected
                     </button>
                     <button
                       onClick={() =>
@@ -1429,7 +2475,6 @@ export function App() {
                       New Note
                     </button>
 
-                    {/* Board "..." More */}
                     <div className="relative">
                       <button
                         onClick={() =>
@@ -1439,7 +2484,7 @@ export function App() {
                         }
                         className="rounded-full p-1.5 hover:bg-gray-100"
                       >
-                        <MoreHorizontal className="w-3.5 h-3.5" />
+                        <MoreHorizontal className="w-3.5 h-3.5"/>
                       </button>
                       {boardMoreId === board.id && (
                         <div className="absolute right-0 top-8 z-40 w-40 rounded-2xl border border-gray-200 bg-white p-1.5 shadow-xl text-xs text-gray-700">
@@ -1459,28 +2504,8 @@ export function App() {
                             }}
                             className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
                           >
-                            <Tag className="w-3.5 h-3.5" />
+                            <Tag className="w-3.5 h-3.5"/>
                             <span>Board tags</span>
-                          </button>
-                          <button
-                            onClick={() => {
-                              setSearchOpen(true);
-                              setBoardMoreId(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
-                          >
-                            <Search className="w-3.5 h-3.5" />
-                            <span>Search</span>
-                          </button>
-                          <button
-                            onClick={() => {
-                              setFocusMode((f) => !f);
-                              setBoardMoreId(null);
-                            }}
-                            className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
-                          >
-                            <Maximize2 className="w-3.5 h-3.5" />
-                            <span>Focus</span>
                           </button>
                           <button
                             onClick={() => {
@@ -1493,7 +2518,7 @@ export function App() {
                             }}
                             className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
                           >
-                            <Bookmark className="w-3.5 h-3.5" />
+                            <Bookmark className="w-3.5 h-3.5"/>
                             <span>Save</span>
                           </button>
                           <button
@@ -1509,7 +2534,7 @@ export function App() {
                             }}
                             className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
                           >
-                            <Pin className="w-3.5 h-3.5" />
+                            <Pin className="w-3.5 h-3.5"/>
                             <span>Pin</span>
                           </button>
                           <button
@@ -1519,7 +2544,7 @@ export function App() {
                             }}
                             className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 hover:bg-gray-100"
                           >
-                            <Download className="w-3.5 h-3.5" />
+                            <Download className="w-3.5 h-3.5"/>
                             <span>Export</span>
                           </button>
                           <div className="flex items-center gap-1 px-2.5 py-1.5">
@@ -1549,6 +2574,7 @@ export function App() {
                 <input
                   type="text"
                   value={board.title}
+                  onMouseDown={(e) => e.stopPropagation()}
                   onChange={(e) =>
                     setBoards((prev) =>
                       prev.map((b) =>
@@ -1562,39 +2588,7 @@ export function App() {
             );
           })}
 
-          {/* Connectors & Freehand Ink SVG Layer */}
-          <svg className="pointer-events-none absolute inset-0 h-[4000px] w-[4000px] overflow-visible">
-            {edges.map((edge) => {
-              const from = cards.find((c) => c.id === edge.fromCardId);
-              const to = cards.find((c) => c.id === edge.toCardId);
-              if (!from || !to) return null;
-              return (
-                <line
-                  key={edge.id}
-                  x1={from.x + (from.width || 272) / 2}
-                  y1={from.y + (from.height || 200) / 2}
-                  x2={to.x + (to.width || 272) / 2}
-                  y2={to.y + (to.height || 200) / 2}
-                  stroke="#4b5563"
-                  strokeWidth={1.5}
-                  strokeDasharray="4 4"
-                />
-              );
-            })}
-            {strokes.map((st) => (
-              <polyline
-                key={st.id}
-                fill="none"
-                stroke="#374151"
-                strokeWidth={2}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                points={st.points.map((p) => `${p.x},${p.y}`).join(' ')}
-              />
-            ))}
-          </svg>
-
-          {/* Cards */}
+          {/* Non-Overlapping Cards */}
           {visibleCards.map((card) => {
             const backlinks = edges.filter(
               (ed) => ed.fromCardId === card.id || ed.toCardId === card.id
@@ -1602,8 +2596,13 @@ export function App() {
             return (
               <div
                 key={card.id}
-                style={{ left: card.x, top: card.y }}
-                className="absolute"
+                data-weave-card="true"
+                style={{
+                  left: card.x,
+                  top: card.y,
+                  transition: isSmoothMotion ? 'left 260ms ease, top 260ms ease' : 'none',
+                }}
+                className="pointer-events-auto absolute"
               >
                 <CanvasCard
                   card={card}
@@ -1612,6 +2611,13 @@ export function App() {
                   isConnectSource={connectSourceId === card.id}
                   backlinkCount={backlinks}
                   onSelect={handleCardMouseDown}
+                  onDragEnd={() => enforceSpatialLayout(card.id)}
+                  onDoubleClickCard={(id) => {
+                    const target = cards.find((c) => c.id === id);
+                    if (target?.kind === 'draft') {
+                      openDraftStudio(target.boardId, target);
+                    }
+                  }}
                   onUpdate={updateCard}
                   onDelete={deleteCard}
                   onDuplicate={duplicateCard}
@@ -1626,9 +2632,7 @@ export function App() {
                       title: target?.title || 'Note Context',
                     });
                   }}
-                  onRunXRay={handleRunXRay}
-                  onRunMicroFlow={handleRunMicroFlow}
-                  onRunInlineCommand={handleRunInlineCommand}
+                  onRunCardAction={handleRunCardAction}
                 />
               </div>
             );
@@ -1636,55 +2640,88 @@ export function App() {
         </div>
       </div>
 
-      {/* Double-Click Empty Canvas Floating Ask Gemini Prompt */}
+      {/* Double-Click Empty Canvas Floating Ask Gemini Prompt (No X icon, Upgraded Chips) */}
       {canvasPromptPos && (
-        <form
-          onSubmit={handleCanvasPromptSubmit}
+        <div
+          data-weave-ui="true"
           style={{
             left: canvasPromptPos.screenX,
             top: canvasPromptPos.screenY,
           }}
-          className="fixed z-40 w-80 rounded-full border border-gray-200 bg-white px-3.5 py-2 shadow-xl flex items-center gap-2"
+          className="fixed z-40 w-88 rounded-2xl border border-gray-200 bg-white p-2.5 shadow-xl space-y-2"
         >
-          <Sparkles className="w-4 h-4 text-sky-700 shrink-0" />
-          <input
-            autoFocus
-            type="text"
-            value={canvasPromptInput}
-            onChange={(e) => setCanvasPromptInput(e.target.value)}
-            placeholder='Generate note, "find ...", or board name...'
-            className="flex-1 bg-transparent text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none"
-          />
-          {canvasPromptBusy ? (
-            <span className="text-[10px] text-sky-700">...</span>
-          ) : (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runSpatialPromptAction('custom');
+            }}
+            className="flex items-center gap-2 rounded-full bg-gray-50 px-3 py-1.5 border border-gray-200 focus-within:border-gray-700 focus-within:bg-white"
+          >
+            <Wand2 className="w-3.5 h-3.5 text-gray-700 shrink-0"/>
+            <input
+              autoFocus
+              type="text"
+              value={canvasPromptInput}
+              onChange={(e) => setCanvasPromptInput(e.target.value)}
+              placeholder='Synthesize here, "find ...", or jump to board...'
+              className="flex-1 bg-transparent text-xs text-gray-800 placeholder:text-gray-400 focus:outline-none"
+            />
             <button
-              type="button"
-              onClick={() => setCanvasPromptPos(null)}
-              className="text-gray-400 hover:text-gray-700"
+              type="submit"
+              disabled={canvasPromptBusy}
+              className="rounded-full bg-gray-900 p-1 text-white"
             >
-              <X className="w-3.5 h-3.5" />
+              <ArrowUp className="w-3 h-3"/>
             </button>
-          )}
-        </form>
-      )}
+          </form>
 
-      {/* Bottom-Left Canvas Stats */}
-      {!focusMode && (
-        <div className="absolute bottom-4 left-4 z-30 rounded-full border border-gray-200/90 bg-white/90 px-3.5 py-1.5 text-[11px] text-gray-500 shadow-xs backdrop-blur-xs">
-          {visibleCards.length} notes · {boards.length} boards · {edges.length}{' '}
-          links
+          <div className="flex flex-wrap items-center gap-1 text-[11px]">
+            <button
+              onClick={() => runSpatialPromptAction('cluster')}
+              disabled={canvasPromptBusy}
+              className="rounded-full border border-gray-200 px-2.5 py-0.5 text-gray-700 hover:bg-gray-100"
+            >
+              Synthesize cluster
+            </button>
+            <button
+              onClick={() => runSpatialPromptAction('contradictions')}
+              disabled={canvasPromptBusy}
+              className="rounded-full border border-gray-200 px-2.5 py-0.5 text-gray-700 hover:bg-gray-100"
+            >
+              Surface contradictions
+            </button>
+            <button
+              onClick={() => runSpatialPromptAction('questions')}
+              disabled={canvasPromptBusy}
+              className="rounded-full border border-gray-200 px-2.5 py-0.5 text-gray-700 hover:bg-gray-100"
+            >
+              Map next questions
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Bottom-Center Dock: cursor · pan · lasso · connect · board */}
-      <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 rounded-full border border-gray-200/90 bg-white/95 px-2.5 py-1.5 shadow-md backdrop-blur-xs text-xs">
+      {/* Bottom-Left Canvas Stats + Live Zoom Level */}
+      {!focusMode && (
+        <div
+          data-weave-ui="true"
+          className="fixed bottom-4 left-4 z-30 rounded-full border border-gray-200/90 bg-white/90 px-3.5 py-1.5 text-[11px] text-gray-500 shadow-xs backdrop-blur-xs"
+        >
+          {visibleCards.length} notes · {boards.length} boards ·{' '}
+          {Math.round(zoom * 100)}%
+        </div>
+      )}
+
+      {/* Bottom-Center Dock */}
+      <div
+        data-weave-ui="true"
+        className="fixed bottom-4 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 rounded-full border border-gray-200/90 bg-white/95 px-2.5 py-1.5 shadow-md backdrop-blur-xs text-xs"
+      >
         {(
           [
-            { id: 'select', label: 'cursor', icon: MousePointer2 },
-            { id: 'pan', label: 'pan', icon: Hand },
-            { id: 'lasso', label: 'lasso', icon: Lasso },
-            { id: 'connect', label: 'connect', icon: Spline },
+            { id: 'select', label: 'Cursor', icon: MousePointer2 },
+            { id: 'pan', label: 'Pan', icon: Hand },
+            { id: 'lasso', label: 'Lasso Select', icon: Lasso },
           ] as const
         ).map((t) => {
           const Icon = t.icon;
@@ -1696,181 +2733,224 @@ export function App() {
                 setConnectSourceId(null);
                 setActiveTool(t.id);
               }}
-              className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 transition ${
+              title={t.label}
+              className={`rounded-full p-2 transition ${
                 active
-                  ? 'bg-sky-800 text-white font-medium'
+                  ? 'bg-gray-900 text-white'
                   : 'text-gray-700 hover:bg-gray-100'
               }`}
             >
-              <Icon className="w-3.5 h-3.5" />
-              <span>{t.label}</span>
+              <Icon className="w-3.5 h-3.5"/>
             </button>
           );
         })}
+
+        <div className="h-4 w-px bg-gray-200 mx-1" />
 
         <button
           onClick={() => createBoard()}
           className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-gray-700 hover:bg-gray-100 transition"
         >
-          <SquareDashed className="w-3.5 h-3.5 text-gray-700" />
-          <span>board</span>
+          <SquareDashed className="w-3.5 h-3.5 text-gray-700"/>
+          <span>Board</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setConnectSourceId(null);
+            setActiveTool((t) => (t === 'connect' ? 'select' : 'connect'));
+          }}
+          className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 transition ${
+            activeTool === 'connect'
+              ? 'bg-gray-900 text-white'
+              : 'text-gray-700 hover:bg-gray-100'
+          }`}
+        >
+          <Spline className="w-3.5 h-3.5"/>
+          <span>Connect</span>
+        </button>
+
+        <button
+          onClick={alignToGrid}
+          className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-gray-700 hover:bg-gray-100 transition"
+        >
+          <LayoutGrid className="w-3.5 h-3.5 text-gray-700"/>
+          <span>Align</span>
+        </button>
+
+        <button
+          onClick={() => setFocusMode((f) => !f)}
+          className={`flex items-center gap-1.5 rounded-full px-3 py-1.5 transition ${
+            focusMode
+              ? 'bg-gray-900 text-white'
+              : 'text-gray-700 hover:bg-gray-100'
+          }`}
+        >
+          <Maximize2 className="w-3.5 h-3.5"/>
+          <span>Focus</span>
         </button>
       </div>
 
-      {/* Bottom-Right Utility Stack: focus · minimap · history · zoom · undo · redo · help · align */}
-      <aside className="absolute bottom-4 right-4 z-30 flex flex-col items-end gap-1 rounded-2xl border border-gray-200/90 bg-white/95 p-1.5 shadow-sm backdrop-blur-xs text-[11px] text-gray-700">
-        <button
-          onClick={() => setFocusMode((f) => !f)}
-          className={`flex items-center gap-1.5 rounded-full px-2.5 py-1 ${
-            focusMode ? 'bg-sky-800 text-white' : 'hover:bg-gray-100'
-          }`}
+      {/* Bottom-Right Corner: Pure Icons Only */}
+      {!focusMode && (
+        <aside
+          data-weave-ui="true"
+          className="fixed bottom-4 right-4 z-30 flex items-center gap-0.5 rounded-full border border-gray-200/90 bg-white/95 px-2 py-1 shadow-sm backdrop-blur-xs text-gray-700"
         >
-          <span>focus</span>
-          <Maximize2 className="w-3 h-3" />
-        </button>
+          <button
+            onClick={handleUndo}
+            disabled={past.length === 0}
+            className="rounded-full p-1.5 hover:bg-gray-100 disabled:opacity-35"
+            title="Undo"
+          >
+            <Undo2 className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={handleRedo}
+            disabled={future.length === 0}
+            className="rounded-full p-1.5 hover:bg-gray-100 disabled:opacity-35"
+            title="Redo"
+          >
+            <Redo2 className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={() =>
+              animateViewportTo(pan, Math.max(0.4, +(zoom - 0.15).toFixed(2)))
+            }
+            className="rounded-full p-1.5 hover:bg-gray-100"
+            title="Zoom Out"
+          >
+            <ZoomOut className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={() =>
+              animateViewportTo(pan, Math.min(2, +(zoom + 0.15).toFixed(2)))
+            }
+            className="rounded-full p-1.5 hover:bg-gray-100"
+            title="Zoom In"
+          >
+            <ZoomIn className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={() => setMinimapOpen((m) => !m)}
+            className={`rounded-full p-1.5 hover:bg-gray-100 ${
+              minimapOpen ? 'bg-gray-200 text-gray-900' : ''
+            }`}
+            title="Minimap"
+          >
+            <Compass className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={() => setRightPanel('library')}
+            className="rounded-full p-1.5 hover:bg-gray-100"
+            title="History & Library"
+          >
+            <History className="w-3.5 h-3.5"/>
+          </button>
+          <button
+            onClick={() => setHelpOpen((h) => !h)}
+            className="rounded-full p-1.5 hover:bg-gray-100"
+            title="Shortcuts & Help"
+          >
+            <HelpCircle className="w-3.5 h-3.5"/>
+          </button>
+        </aside>
+      )}
 
-        {!focusMode && (
-          <>
-            <button
-              onClick={() => setMinimapOpen((m) => !m)}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100"
-            >
-              <span>minimap</span>
-            </button>
-
-            <button
-              onClick={() => setBoardsDrawerOpen((v) => !v)}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100"
-            >
-              <span>history ({past.length})</span>
-              <History className="w-3 h-3" />
-            </button>
-
-            <div className="flex items-center gap-1 px-2 py-0.5">
-              <button
-                onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.1).toFixed(1)))}
-                className="rounded-full p-1 hover:bg-gray-100"
-              >
-                <ZoomOut className="w-3 h-3" />
-              </button>
-              <span className="font-mono text-[10px]">
-                {Math.round(zoom * 100)}%
+      {/* Docked Right Side Panel (Etch-style flush side panel for Chrome Captures OR Library) */}
+      {rightPanel !== 'none' && (
+        <aside
+          data-weave-ui="true"
+          className="fixed top-14 right-0 bottom-0 z-30 flex w-80 flex-col border-l border-gray-200 bg-white"
+        >
+          <div className="border-b border-gray-100 p-3 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-gray-900">
+                {rightPanel === 'captures'
+                  ? `Chrome Captures (${capturedCards.length})`
+                  : `Library (${cards.length})`}
               </span>
               <button
-                onClick={() => setZoom((z) => Math.min(1.8, +(z + 0.1).toFixed(1)))}
-                className="rounded-full p-1 hover:bg-gray-100"
-              >
-                <ZoomIn className="w-3 h-3" />
-              </button>
-            </div>
-
-            <button
-              onClick={handleUndo}
-              disabled={past.length === 0}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100 disabled:opacity-35"
-            >
-              <span>undo</span>
-              <Undo2 className="w-3 h-3" />
-            </button>
-
-            <button
-              onClick={handleRedo}
-              disabled={future.length === 0}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100 disabled:opacity-35"
-            >
-              <span>redo</span>
-              <Redo2 className="w-3 h-3" />
-            </button>
-
-            <button
-              onClick={() => setHelpOpen((h) => !h)}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100"
-            >
-              <span>help</span>
-              <HelpCircle className="w-3 h-3" />
-            </button>
-
-            <button
-              onClick={alignToGrid}
-              className="flex items-center gap-1.5 rounded-full px-2.5 py-1 hover:bg-gray-100"
-            >
-              <span>align to grid</span>
-              <LayoutGrid className="w-3 h-3" />
-            </button>
-          </>
-        )}
-      </aside>
-
-      {/* Right-Hand Canvas Library Drawer (Synced with Chrome Capture Panel + Drag-and-Drop) */}
-      {libraryOpen && (
-        <aside className="fixed top-16 right-4 bottom-20 z-40 flex w-80 flex-col rounded-2xl border border-gray-200 bg-white shadow-xl">
-          <div className="border-b border-gray-100 p-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex flex-1 items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1.5 text-xs">
-                <Search className="w-3.5 h-3.5 text-gray-500" />
-                <input
-                  type="text"
-                  value={librarySearch}
-                  onChange={(e) => setLibrarySearch(e.target.value)}
-                  placeholder="search"
-                  className="w-full bg-transparent focus:outline-none"
-                />
-              </div>
-              <button
-                onClick={() =>
-                  setLibraryFilter((f) =>
-                    f === 'all' ? 'captured' : f === 'captured' ? 'saved' : 'all'
-                  )
-                }
-                className="rounded-full border border-gray-200 px-2.5 py-1 text-[11px] text-gray-700 hover:bg-gray-50"
-              >
-                filter: {libraryFilter}
-              </button>
-              <button
-                onClick={() => setLibraryOpen(false)}
+                onClick={() => setRightPanel('none')}
                 className="p-1 text-gray-400 hover:text-gray-700"
               >
-                <X className="w-4 h-4" />
+                <X className="w-4 h-4"/>
               </button>
             </div>
 
-            <button
-              onClick={() => {
-                setCards((prev) =>
-                  prev.map((c, idx) =>
-                    c.inLibraryOnly
-                      ? {
-                          ...c,
-                          inLibraryOnly: false,
-                          x: 160 + (idx % 3) * 290,
-                          y: 150 + Math.floor(idx / 3) * 220,
-                        }
-                      : c
-                  )
-                );
-              }}
-              className="w-full rounded-full border border-gray-200 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 transition"
-            >
-              add all captured notes
-            </button>
+            <div className="flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1.5 text-xs">
+              <Search className="w-3.5 h-3.5 text-gray-500"/>
+              <input
+                type="text"
+                value={panelSearch}
+                onChange={(e) => setPanelSearch(e.target.value)}
+                placeholder={
+                  rightPanel === 'captures'
+                    ? 'Filter captures...'
+                    : 'Search all notes...'
+                }
+                className="w-full bg-transparent focus:outline-none"
+              />
+            </div>
+
+            {rightPanel === 'captures' && capturedCards.length > 0 && (
+              <button
+                onClick={() => {
+                  setIsSmoothMotion(true);
+                  const resolved = resolveSpatialLayout(
+                    cards.map((c, idx) =>
+                      c.inCaptureStream
+                        ? {
+                            ...c,
+                            inCaptureStream: false,
+                            x: 160 + (idx % 3) * 300,
+                            y: 140 + Math.floor(idx / 3) * 224,
+                          }
+                        : c
+                    ),
+                    boards
+                  );
+                  setCards(resolved.cards);
+                  setBoards(resolved.boards);
+                  setTimeout(() => setIsSmoothMotion(false), 300);
+                }}
+                className="w-full rounded-full border border-gray-200 py-1.5 text-xs font-medium text-gray-700 hover:bg-gray-50 transition"
+              >
+                Place all on canvas
+              </button>
+            )}
           </div>
 
           <div className="scrollbar-subtle flex-1 overflow-y-auto p-3 space-y-2.5">
-            {libraryCards.length === 0 ? (
-              <p className="py-12 text-center text-xs text-gray-400">
-                Captured notes from Chrome appear here. Drag any card onto the
-                canvas.
+            {sidePanelCards.length === 0 ? (
+              <p className="py-12 text-center text-xs text-gray-400 px-4">
+                {rightPanel === 'captures'
+                  ? 'Highlights, snaps, and PDF notes from Chrome appear here. Drag any card onto the canvas.'
+                  : 'All workspace notes and boards appear here.'}
               </p>
             ) : (
-              libraryCards.map((c) => (
+              sidePanelCards.map((c) => (
                 <div
                   key={c.id}
                   draggable
                   onDragStart={(e) => e.dataTransfer.setData('text/card-id', c.id)}
+                  onClick={() => {
+                    if (!c.inCaptureStream) {
+                      animateViewportTo({ x: -c.x + 260, y: -c.y + 180 });
+                      setSelectedIds([c.id]);
+                    }
+                  }}
                   className={`rounded-2xl border p-3.5 text-xs cursor-grab active:cursor-grabbing ${
                     PASTEL_BG[c.tint || 'default']
                   }`}
                 >
+                  {c.imageUrl && (
+                    <img
+                      src={c.imageUrl}
+                      alt={c.title}
+                      className="mb-2 max-h-28 w-full rounded-lg object-contain bg-white"
+                    />
+                  )}
                   <div className="font-semibold text-gray-900 mb-1">
                     {c.title || 'Untitled'}
                   </div>
@@ -1884,78 +2964,23 @@ export function App() {
         </aside>
       )}
 
-      {/* Right-Hand Boards Drawer (Triggered from top-bar "boards") */}
-      {boardsDrawerOpen && (
-        <aside className="fixed top-16 right-4 bottom-20 z-40 flex w-76 flex-col rounded-2xl border border-gray-200 bg-white shadow-xl">
-          <div className="flex items-center justify-between border-b border-gray-100 p-3.5">
-            <span className="text-xs font-semibold text-gray-800">
-              Spatial Boards ({boards.length})
-            </span>
-            <div className="flex items-center gap-1">
-              <button
-                onClick={() => createBoard()}
-                className="rounded-full bg-gray-900 px-2.5 py-1 text-[11px] font-medium text-white"
-              >
-                + Board
-              </button>
-              <button
-                onClick={() => setBoardsDrawerOpen(false)}
-                className="p-1 text-gray-400 hover:text-gray-700"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-
-          <div className="scrollbar-subtle flex-1 overflow-y-auto p-3 space-y-2">
-            {boards.length === 0 ? (
-              <p className="py-10 text-center text-xs text-gray-400">
-                No boards yet. Click + Board or press board in the bottom dock.
-              </p>
-            ) : (
-              boards.map((b) => (
-                <div
-                  key={b.id}
-                  onClick={() => {
-                    setPan({ x: -b.x + 140, y: -b.y + 110 });
-                    setBoardsDrawerOpen(false);
-                  }}
-                  className="flex items-center justify-between rounded-2xl border border-gray-200 p-3 text-xs hover:border-sky-700 cursor-pointer"
-                >
-                  <div className="flex items-center gap-2">
-                    <Layers className="w-3.5 h-3.5 text-gray-600" />
-                    <span className="font-medium text-gray-900">{b.title}</span>
-                  </div>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openDraftStudio(b.id);
-                    }}
-                    className="rounded-full bg-gray-100 px-2 py-0.5 text-[10px] text-gray-700 hover:bg-gray-200"
-                  >
-                    Draft
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </aside>
-      )}
-
-      {/* Resources Tracker Drawer */}
+      {/* Resources Drawer */}
       {resourcesOpen && (
-        <aside className="fixed top-16 right-36 z-40 w-76 rounded-2xl border border-gray-200 bg-white p-3.5 shadow-xl text-xs">
+        <aside
+          data-weave-ui="true"
+          className="fixed top-16 right-64 z-40 w-76 rounded-2xl border border-gray-200 bg-white p-3.5 shadow-xl text-xs"
+        >
           <div className="mb-2.5 flex items-center justify-between">
             <span className="font-semibold text-gray-800">
               Resources ({resources.length})
             </span>
             <button onClick={() => setResourcesOpen(false)}>
-              <X className="w-4 h-4 text-gray-400" />
+              <X className="w-4 h-4 text-gray-400"/>
             </button>
           </div>
           {resources.length === 0 ? (
             <p className="text-gray-400 text-[11px]">
-              Uploaded PDFs, images, and voice notes will appear here.
+              Uploaded PDFs, snaps, and images will appear here.
             </p>
           ) : (
             <div className="scrollbar-subtle max-h-60 overflow-y-auto space-y-1.5">
@@ -1980,6 +3005,7 @@ export function App() {
       {/* Global Search Modal */}
       {searchOpen && (
         <div
+          data-weave-ui="true"
           onClick={() => setSearchOpen(false)}
           className="fixed inset-0 z-50 flex items-start justify-center bg-black/20 pt-24 backdrop-blur-xs"
         >
@@ -1988,7 +3014,7 @@ export function App() {
             className="w-full max-w-md rounded-2xl border border-gray-200 bg-white p-3 shadow-2xl"
           >
             <div className="flex items-center gap-2 border-b border-gray-100 pb-2">
-              <Search className="w-4 h-4 text-gray-500" />
+              <Search className="w-4 h-4 text-gray-500"/>
               <input
                 autoFocus
                 type="text"
@@ -1997,9 +3023,6 @@ export function App() {
                 placeholder="Search notes & boards..."
                 className="flex-1 text-xs focus:outline-none"
               />
-              <button onClick={() => setSearchOpen(false)}>
-                <X className="w-4 h-4 text-gray-400" />
-              </button>
             </div>
             <div className="scrollbar-subtle mt-2 max-h-60 overflow-y-auto space-y-1">
               {cards
@@ -2012,8 +3035,8 @@ export function App() {
                   <button
                     key={c.id}
                     onClick={() => {
-                      updateCard(c.id, { inLibraryOnly: false, hidden: false });
-                      setPan({ x: -c.x + 260, y: -c.y + 180 });
+                      updateCard(c.id, { inCaptureStream: false, hidden: false });
+                      animateViewportTo({ x: -c.x + 260, y: -c.y + 180 });
                       setSelectedIds([c.id]);
                       setSearchOpen(false);
                     }}
@@ -2032,16 +3055,19 @@ export function App() {
         </div>
       )}
 
-      {/* Scoped Context Chat Drawer (Board & Note AI Chats) */}
+      {/* Scoped Context Chat Drawer */}
       {activeChatScope && (
-        <aside className="fixed bottom-16 right-4 z-40 flex h-88 w-80 flex-col rounded-2xl border border-gray-200 bg-white shadow-2xl">
+        <aside
+          data-weave-ui="true"
+          className="fixed bottom-16 right-4 z-40 flex h-88 w-80 flex-col rounded-2xl border border-gray-200 bg-white shadow-2xl"
+        >
           <div className="flex items-center justify-between border-b border-gray-100 px-3.5 py-2.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-gray-900">
-              <Sparkles className="w-3.5 h-3.5 text-sky-700" />
+              <Wand2 className="w-3.5 h-3.5 text-gray-700"/>
               <span className="truncate max-w-52">{activeChatScope.title}</span>
             </div>
             <button onClick={() => setActiveChatScope(null)}>
-              <X className="w-4 h-4 text-gray-400" />
+              <X className="w-4 h-4 text-gray-400"/>
             </button>
           </div>
 
@@ -2051,7 +3077,7 @@ export function App() {
                 key={i}
                 className={`rounded-2xl px-3 py-2 leading-relaxed ${
                   m.role === 'user'
-                    ? 'bg-sky-800 text-white ml-6'
+                    ? 'bg-gray-900 text-white ml-6'
                     : 'bg-gray-100 text-gray-800 mr-4'
                 }`}
               >
@@ -2077,7 +3103,7 @@ export function App() {
                 const { answer } = await runScopedContextChat({
                   question: q,
                   scopeTitle: activeChatScope.title,
-                  contextBlocks: cards.map((c) => ({
+                  contextBlocks: visibleCards.map((c) => ({
                     id: c.id,
                     title: c.title,
                     body: c.body,
@@ -2101,15 +3127,15 @@ export function App() {
               type="text"
               value={chatInput}
               onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Ask Gemini within this scope..."
+              placeholder="Ask within this scope..."
               className="flex-1 rounded-full bg-gray-100 px-3 py-1.5 text-xs focus:outline-none"
             />
             <button
               type="submit"
               disabled={chatBusy}
-              className="rounded-full bg-sky-800 p-1.5 text-white"
+              className="rounded-full bg-gray-900 p-1.5 text-white"
             >
-              <Send className="w-3 h-3" />
+              <ArrowUp className="w-3 h-3"/>
             </button>
           </form>
         </aside>
@@ -2117,7 +3143,10 @@ export function App() {
 
       {/* Minimap Preview */}
       {minimapOpen && (
-        <div className="fixed bottom-16 right-32 z-30 h-32 w-44 rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-md">
+        <div
+          data-weave-ui="true"
+          className="fixed bottom-16 right-4 z-30 h-32 w-44 rounded-2xl border border-gray-200 bg-white/95 p-2 shadow-md"
+        >
           <div className="relative h-full w-full bg-gray-50 rounded-xl overflow-hidden">
             {visibleCards.map((c) => (
               <div
@@ -2126,7 +3155,7 @@ export function App() {
                   left: `${Math.min(85, Math.max(4, c.x / 18))}%`,
                   top: `${Math.min(85, Math.max(4, c.y / 14))}%`,
                 }}
-                className="absolute h-2.5 w-3.5 rounded-xs bg-sky-700/60"
+                className="absolute h-2.5 w-3.5 rounded-xs bg-gray-700/60"
               />
             ))}
           </div>
@@ -2135,17 +3164,20 @@ export function App() {
 
       {/* Keyboard & Shortcut Help Popover */}
       {helpOpen && (
-        <div className="fixed bottom-16 right-32 z-40 w-64 rounded-2xl border border-gray-200 bg-white p-3.5 shadow-xl text-xs space-y-1.5 text-gray-700">
+        <div
+          data-weave-ui="true"
+          className="fixed bottom-16 right-4 z-40 w-64 rounded-2xl border border-gray-200 bg-white p-3.5 shadow-xl text-xs space-y-1.5 text-gray-700"
+        >
           <div className="flex items-center justify-between font-semibold text-gray-900">
             <span>Shortcuts</span>
             <button onClick={() => setHelpOpen(false)}>
-              <X className="w-3.5 h-3.5 text-gray-400" />
+              <X className="w-3.5 h-3.5 text-gray-400"/>
             </button>
           </div>
-          <div>• Double-click canvas: Ask Gemini</div>
-          <div>• Type / in note: Markdown & LaTeX</div>
-          <div>• Type &gt; in note: Inline AI</div>
-          <div>• Drag from Library onto Canvas</div>
+          <div>• Pinch / Ctrl+Scroll: Zoom canvas</div>
+          <div>• Double-click canvas: Synthesize / Jump</div>
+          <div>• Type / in note: Format, Media & LaTeX</div>
+          <div>• Type &gt; in note: Classified AI</div>
         </div>
       )}
     </div>

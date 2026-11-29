@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "katex/dist/katex.min.css";
 
 @layer base {
   body {
@@ -9,7 +10,6 @@
   }
 }
 
-/* Subtle, minimal scrollbars for notes, boards, and drawers */
 .scrollbar-subtle::-webkit-scrollbar {
   width: 4px;
   height: 4px;

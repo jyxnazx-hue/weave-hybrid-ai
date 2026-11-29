@@ -1,4 +1,12 @@
-export type CardKind = 'note' | 'diagram' | 'citation' | 'highlight' | 'annotate';
+export type CardKind =
+  | 'note'
+  | 'diagram'
+  | 'image'
+  | 'interactive'
+  | 'draft'
+  | 'citation'
+  | 'highlight'
+  | 'annotate';
 
 export type InferenceTier = 'ON_DEVICE' | 'IN_CLOUD' | 'LOCAL_FALLBACK';
 
@@ -10,18 +18,25 @@ export type PastelTint =
   | 'sage'
   | 'lavender';
 
-export interface VoiceAttachment {
+export type TextHighlightColor = 'amber' | 'rose' | 'sky' | 'mint' | 'violet';
+
+export interface TextHighlightSpan {
   id: string;
-  audioUrl?: string;
-  transcript: string;
-  durationSec: number;
-  createdAt: number;
+  phrase: string;
+  color: TextHighlightColor;
 }
 
-export interface MicroFlowNode {
+export interface DiagramNode {
   id: string;
   label: string;
   detail?: string;
+}
+
+export interface InteractiveWidgetData {
+  kind: 'table' | 'checklist';
+  headers?: string[];
+  rows?: string[][];
+  items?: { label: string; checked: boolean }[];
 }
 
 export interface CardData {
@@ -38,16 +53,21 @@ export interface CardData {
   sourceUrl?: string;
   sourceLabel?: string;
   imageUrl?: string;
+  showMediaPlaceholder?: boolean;
+  showLinkPlaceholder?: boolean;
+  textHighlights?: TextHighlightSpan[];
+  attachedImages?: { url: string; caption: string }[];
+  diagramNodes?: DiagramNode[];
+  interactiveData?: InteractiveWidgetData;
+  draftMarkdown?: string;
+  draftCitations?: { index: number; cardId: string; label: string }[];
   tags?: string[];
   pinned?: boolean;
   saved?: boolean;
   locked?: boolean;
   hidden?: boolean;
   aiGenerated?: boolean;
-  inLibraryOnly?: boolean;
-  xrayPoints?: string[];
-  microFlow?: MicroFlowNode[];
-  voiceNotes?: VoiceAttachment[];
+  inCaptureStream?: boolean;
   isSkeleton?: boolean;
   inferenceSource?: InferenceTier;
   createdAt: number;
@@ -79,22 +99,21 @@ export interface DrawStroke {
   points: { x: number; y: number }[];
 }
 
+export interface HighlightZone {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ResourceItem {
   id: string;
   name: string;
-  type: 'pdf' | 'webpage' | 'image' | 'voice';
+  type: 'pdf' | 'webpage' | 'image';
   anchor: string;
   cardId?: string;
   addedAt: number;
-}
-
-export interface RouterTraceEntry {
-  id: string;
-  action: string;
-  modelLabel: string;
-  source: InferenceTier;
-  latencyMs: number;
-  timestamp: number;
 }
 
 export type CanvasTool =
@@ -102,16 +121,7 @@ export type CanvasTool =
   | 'pan'
   | 'lasso'
   | 'connect'
-  | 'board'
-  | 'draw';
-
-export type TopFilterTab =
-  | 'all'
-  | 'boards'
-  | 'ai-notes'
-  | 'pinned'
-  | 'tags'
-  | 'saved'
-  | 'ai-chats';
+  | 'draw'
+  | 'highlight';
 
 export type AppViewMode = 'canvas' | 'sidepanel' | 'draft';
